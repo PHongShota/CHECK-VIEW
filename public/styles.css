@@ -597,7 +597,12 @@ code {
 }
 
 .metric-cell {
-  min-width: 92px;
+  min-width: 112px;
+}
+
+.metric-stack .num-val {
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 .metric-stack {

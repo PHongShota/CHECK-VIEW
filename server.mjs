@@ -14,6 +14,8 @@ const VALID_STATUSES = new Set(['pending', 'checking', 'ok', 'private', 'not_fou
 const USERNAME_RE = /^[a-zA-Z0-9._]{1,24}$/;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 const CACHE_TTL_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 13000;
 const resultCache = new Map();
@@ -173,12 +175,17 @@ function parseEmbedHtml(html, fallbackUsername) {
   return { profile, recentViews5 };
 }
 
-async function checkViaTikTokEmbed(username) {
-  const url = `https://www.tiktok.com/embed/@${encodeURIComponent(username)}`;
+async function checkViaTikTokEmbed(username, attempt = 0) {
+  const query = attempt === 0 ? '?lang=en' : `?lang=en&_r=${Date.now()}`;
+  const url = `https://www.tiktok.com/embed/@${encodeURIComponent(username)}${query}`;
+  const ua = attempt >= 2 ? MOBILE_UA : UA;
   try {
     const res = await fetchWithTimeout(
       url,
-      { headers: browserHeaders({ Referer: `https://www.tiktok.com/@${username}` }), redirect: 'follow' },
+      {
+        headers: browserHeaders({ 'User-Agent': ua, Referer: `https://www.tiktok.com/@${username}` }),
+        redirect: 'follow'
+      },
       REQUEST_TIMEOUT_MS
     );
     if (res.status === 404) return { notFound: true, reason: 'TikTok trả về 404' };
@@ -195,8 +202,11 @@ async function checkViaTikTokEmbed(username) {
         source: 'tiktok'
       };
     }
-    if (parsed?.notFound || res.status === 400) {
-      return { notFound: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
+    if (parsed?.notFound) {
+      return { notFound: true, reason: 'TikTok báo không tìm thấy kênh' };
+    }
+    if (res.status === 400 || parsed?.error) {
+      return { blocked: true, reason: `TikTok tạm thời không trả hồ sơ (${res.status})` };
     }
     return { blocked: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
   } catch (err) {
@@ -343,7 +353,9 @@ async function checkViaOEmbed(username) {
       { headers: browserHeaders({ Accept: 'application/json' }) },
       10000
     );
-    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'oembed' };
+    if (res.status === 404 || res.status === 400) {
+      return { status: 'not_found', message: 'Kênh không tồn tại', source: 'oembed' };
+    }
     if (!res.ok) return null;
     const json = await res.json().catch(() => null);
     if (!json?.author_name) return null;
@@ -415,39 +427,42 @@ async function checkAccount(rawInput, { force = false } = {}) {
 
   const task = (async () => {
     let result = await checkViaTikTokEmbed(username);
-    if (result?.blocked || result?.notFound) {
-      const primaryReason = result.reason || 'Không thể kiểm tra kênh lúc này';
-      const embedNotFound = Boolean(result.notFound);
-      if (embedNotFound) {
-        await sleep(350);
-        const retryEmbed = await checkViaTikTokEmbed(username);
-        if (retryEmbed && !retryEmbed.blocked && !retryEmbed.notFound && retryEmbed.status) {
-          result = retryEmbed;
-        } else {
-          result = null;
-        }
-      } else {
-        result = null;
+    if (result?.notFound) {
+      await sleep(350);
+      const retry = await checkViaTikTokEmbed(username, 1);
+      if (retry && retry.status && !retry.blocked && !retry.notFound) {
+        result = retry;
       }
-      if (!result) {
-        const profileResult = await checkViaTikTok(username);
-        if (profileResult && !profileResult.blocked && profileResult.status) {
-          result = profileResult;
+    }
+    if (result?.blocked) {
+      for (let attempt = 1; attempt <= 2 && result?.blocked; attempt++) {
+        await sleep(attempt * 450);
+        const retry = await checkViaTikTokEmbed(username, attempt);
+        if (retry && retry.status && !retry.blocked && !retry.notFound) {
+          result = retry;
+        } else if (retry?.notFound) {
+          result = retry;
+          break;
+        }
+      }
+    }
+    if (!result || result.blocked || result.notFound) {
+      const primaryReason = result?.reason || 'TikTok tạm thời không trả dữ liệu, thử lại sau';
+      const profileResult = await checkViaTikTok(username);
+      if (profileResult && !profileResult.blocked && profileResult.status) {
+        result = profileResult;
+      } else {
+        const oembed = await checkViaOEmbed(username);
+        if (oembed && oembed.status) {
+          result = oembed;
         } else {
-          const oembed = await checkViaOEmbed(username);
-          if (oembed && oembed.status === 'ok') {
-            result = oembed;
-          } else if (oembed && oembed.status === 'not_found') {
-            result = oembed;
+          const tikwm = await checkViaTikwm(username);
+          if (tikwm && tikwm.status && !tikwm.blocked) {
+            result = tikwm;
+          } else if (profileResult?.status === 'not_found') {
+            result = profileResult;
           } else {
-            const tikwm = await checkViaTikwm(username);
-            if (tikwm && tikwm.status && !tikwm.blocked) {
-              result = tikwm;
-            } else if (embedNotFound || profileResult?.status === 'not_found') {
-              result = { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'tiktok' };
-            } else {
-              result = { status: 'error', message: primaryReason, profile: null, source: 'tiktok' };
-            }
+            result = { status: 'error', message: primaryReason, profile: null, source: 'tiktok' };
           }
         }
       }

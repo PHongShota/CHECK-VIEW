@@ -567,7 +567,7 @@ function metricCellHtml(row, key, label) {
   return `
     <td class="num metric-cell" title="${escapeHtml(title)}">
       <div class="metric-stack">
-        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${shortenNumber(value)}</span>
+        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${formatNumber(value)}</span>
         ${deltaHtml}
       </div>
     </td>
