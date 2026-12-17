@@ -10,8 +10,11 @@ Công cụ web kiểm tra hàng loạt kênh TikTok (tối đa 50 kênh mỗi l�
 - Kiểm tra song song 5 kênh mỗi lúc, hiển thị tiến độ và kết quả ngay khi từng kênh xong.
 - Hiển thị trạng thái: Hoạt động, Riêng tư, Không tồn tại, Bị khóa, Không hợp lệ, Lỗi kiểm tra.
 - Thống kê Followers, Likes, Video, Following, avatar, tên kênh, tick xác minh.
+- **Tổng view 5 video gần nhất** của mỗi kênh (cộng lượt xem 5 video mới nhất lấy từ TikTok).
+- Mỗi kênh có **ô Note ghi chú** và **ô Link kênh cần note nhiều dòng** riêng, tự động lưu lại cùng kênh.
+- Kiểm tra lại tự động khi TikTok trả lỗi tạm thời (retry + đối chiếu nhiều nguồn) để tránh báo nhầm kênh đang hoạt động thành "Không tồn tại".
 - Lọc theo trạng thái, tìm kiếm, kiểm tra lại từng kênh, xóa từng kênh, kiểm tra lại các kênh lỗi.
-- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục.
+- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục, kèm tổng view 5 video, note và link kênh.
 
 ## Chạy local
 

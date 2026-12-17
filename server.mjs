@@ -30,6 +30,10 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function compactNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : 0;
@@ -161,7 +165,12 @@ function parseEmbedHtml(html, fallbackUsername) {
     fallbackUsername
   );
   if (!profile) return { error: true, errorCode: Number(ui.code) || 0 };
-  return { profile };
+  const videos = Array.isArray(entry.videoList) ? entry.videoList : null;
+  const latestFive = videos ? videos.slice(0, 5) : [];
+  const recentViews5 = videos
+    ? latestFive.reduce((sum, v) => sum + (Number(v.playCount ?? v.play_count ?? 0) || 0), 0)
+    : null;
+  return { profile, recentViews5 };
 }
 
 async function checkViaTikTokEmbed(username) {
@@ -172,7 +181,7 @@ async function checkViaTikTokEmbed(username) {
       { headers: browserHeaders({ Referer: `https://www.tiktok.com/@${username}` }), redirect: 'follow' },
       REQUEST_TIMEOUT_MS
     );
-    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+    if (res.status === 404) return { notFound: true, reason: 'TikTok trả về 404' };
     if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
     const html = await res.text();
     const parsed = parseEmbedHtml(html, username);
@@ -182,11 +191,12 @@ async function checkViaTikTokEmbed(username) {
         status: profile.private ? 'private' : 'ok',
         message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
         profile,
+        recentViews5: parsed.recentViews5,
         source: 'tiktok'
       };
     }
     if (parsed?.notFound || res.status === 400) {
-      return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+      return { notFound: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
     }
     return { blocked: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
   } catch (err) {
@@ -301,10 +311,16 @@ async function checkViaTikwm(username) {
       const stats = json.data.stats || user.stats || {};
       const profile = normalizeProfile(user, stats, username);
       if (profile) {
+        const vids = Array.isArray(json.data.videos) ? json.data.videos : null;
+        const latestFive = vids ? vids.slice(0, 5) : [];
+        const recentViews5 = vids
+          ? latestFive.reduce((sum, v) => sum + (Number(v.play_count ?? v.playCount ?? 0) || 0), 0)
+          : null;
         return {
           status: profile.private ? 'private' : 'ok',
           message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
           profile,
+          recentViews5,
           source: 'tikwm'
         };
       }
@@ -399,23 +415,40 @@ async function checkAccount(rawInput, { force = false } = {}) {
 
   const task = (async () => {
     let result = await checkViaTikTokEmbed(username);
-    if (result?.blocked) {
-      const primaryReason = result.reason;
-      const profileResult = await checkViaTikTok(username);
-      if (profileResult && !profileResult.blocked && profileResult.status) {
-        result = profileResult;
-      } else {
-        const fallbacks = [await checkViaTikwm(username), await checkViaOEmbed(username)];
-        const usable = fallbacks.find((r) => r && r.status && !r.blocked);
-        if (usable) {
-          result = usable;
+    if (result?.blocked || result?.notFound) {
+      const primaryReason = result.reason || 'Không thể kiểm tra kênh lúc này';
+      const embedNotFound = Boolean(result.notFound);
+      if (embedNotFound) {
+        await sleep(350);
+        const retryEmbed = await checkViaTikTokEmbed(username);
+        if (retryEmbed && !retryEmbed.blocked && !retryEmbed.notFound && retryEmbed.status) {
+          result = retryEmbed;
         } else {
-          result = {
-            status: 'error',
-            message: primaryReason || 'Không thể kiểm tra kênh lúc này',
-            profile: null,
-            source: 'tiktok'
-          };
+          result = null;
+        }
+      } else {
+        result = null;
+      }
+      if (!result) {
+        const profileResult = await checkViaTikTok(username);
+        if (profileResult && !profileResult.blocked && profileResult.status) {
+          result = profileResult;
+        } else {
+          const oembed = await checkViaOEmbed(username);
+          if (oembed && oembed.status === 'ok') {
+            result = oembed;
+          } else if (oembed && oembed.status === 'not_found') {
+            result = oembed;
+          } else {
+            const tikwm = await checkViaTikwm(username);
+            if (tikwm && tikwm.status && !tikwm.blocked) {
+              result = tikwm;
+            } else if (embedNotFound || profileResult?.status === 'not_found') {
+              result = { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'tiktok' };
+            } else {
+              result = { status: 'error', message: primaryReason, profile: null, source: 'tiktok' };
+            }
+          }
         }
       }
     }
@@ -425,6 +458,7 @@ async function checkAccount(rawInput, { force = false } = {}) {
       status: result.status || 'error',
       message: result.message || '',
       profile: result.profile || null,
+      recentViews5: result.recentViews5 === undefined || result.recentViews5 === null ? null : compactNumber(result.recentViews5),
       source: result.source || 'tiktok',
       limited: Boolean(result.limited),
       checkedAt: new Date().toISOString()
@@ -473,6 +507,8 @@ function sanitizeSavedRow(item) {
   if (!item || typeof item !== 'object') return null;
   const raw = String(item.raw || item.input || '').trim().slice(0, 500);
   if (!raw) return null;
+  const note = String(item.note || '').slice(0, 2000);
+  const links = String(item.links || '').slice(0, 8000);
   let status = VALID_STATUSES.has(item.status) ? item.status : 'pending';
   if (status === 'checking') status = 'pending';
   const result = item.result && typeof item.result === 'object'
@@ -482,6 +518,7 @@ function sanitizeSavedRow(item) {
         status: VALID_STATUSES.has(item.result.status) && item.result.status !== 'checking' ? item.result.status : status,
         message: String(item.result.message || '').slice(0, 400),
         profile: sanitizeSavedProfile(item.result.profile),
+        recentViews5: sanitizeNullableNumber(item.result.recentViews5),
         source: String(item.result.source || '').slice(0, 30),
         limited: Boolean(item.result.limited),
         checkedAt: String(item.result.checkedAt || '').slice(0, 40)
@@ -492,14 +529,18 @@ function sanitizeSavedRow(item) {
       raw,
       username: String(item.username || result.username || '').trim().slice(0, 64),
       status: 'pending',
-      result: null
+      result: null,
+      note,
+      links
     };
   }
   return {
     raw,
     username: String(item.username || result?.username || '').trim().slice(0, 64),
     status,
-    result
+    result,
+    note,
+    links
   };
 }
 

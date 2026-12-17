@@ -151,6 +151,7 @@ function normalizeSavedResult(result, row) {
     status,
     message: result.message || '',
     profile: result.profile || null,
+    recentViews5: result.recentViews5 ?? null,
     source: result.source || '',
     limited: Boolean(result.limited),
     checkedAt: result.checkedAt || ''
@@ -176,7 +177,9 @@ function hydrateGroups(rawGroups) {
         raw,
         username: String(item.username || result?.username || clientExtractKey(raw) || ''),
         status: result ? result.status : (status === 'pending' ? 'pending' : status),
-        result
+        result,
+        note: String(item.note || ''),
+        links: String(item.links || '')
       });
       if (rows.length >= MAX_ACCOUNTS) break;
     }
@@ -190,7 +193,9 @@ function serializeRow(row) {
     raw: row.raw,
     username: row.username || row.result?.username || clientExtractKey(row.raw),
     status,
-    result: status === 'pending' ? null : row.result || null
+    result: status === 'pending' ? null : row.result || null,
+    note: row.note || '',
+    links: row.links || ''
   };
 }
 
@@ -322,7 +327,9 @@ function syncRowsFromTextarea() {
       raw,
       username: clientExtractKey(raw),
       status: 'pending',
-      result: null
+      result: null,
+      note: '',
+      links: ''
     };
   });
   state.groups[state.activeGroup] = rows;
@@ -427,7 +434,12 @@ function rowMatchesFilter(row) {
 function statusBadgeHtml(row) {
   const s = row.status || 'pending';
   const meta = STATUS_META[s] || STATUS_META.pending;
-  return `<span class="status-badge ${meta.cls}">${escapeHtml(meta.label)}</span>`;
+  const titleParts = [];
+  if (row.result?.message) titleParts.push(row.result.message);
+  if (row.result?.source) titleParts.push(`Nguồn: ${SOURCE_LABEL[row.result.source] || row.result.source}`);
+  if (row.result?.checkedAt) titleParts.push(formatTime(row.result.checkedAt));
+  const title = titleParts.join(' • ');
+  return `<span class="status-badge ${meta.cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(meta.label)}</span>`;
 }
 
 function channelCellHtml(row) {
@@ -475,21 +487,28 @@ function statsCellHtml(row, key) {
   return `<td class="num" title="${title}"><span class="num-val">${shortenNumber(value)}</span></td>`;
 }
 
-function noteCellHtml(row) {
-  const result = row.result;
-  if (!result) {
-    return '<td class="note-cell"><span class="note-sub">Chưa kiểm tra</span></td>';
+function views5CellHtml(row) {
+  const s = row.status || 'pending';
+  const rawVal = row.result?.recentViews5;
+  if ((s !== 'ok' && s !== 'private') || rawVal === null || rawVal === undefined) {
+    return '<td class="num"><span class="num-val dim">—</span></td>';
   }
-  const source = SOURCE_LABEL[result.source] || result.source || '';
-  const time = formatTime(result.checkedAt);
-  const subParts = [];
-  if (source) subParts.push(`Nguồn: ${escapeHtml(source)}`);
-  if (time) subParts.push(time);
-  const msg = result.message || (row.status === 'ok' ? 'Kênh hoạt động bình thường' : '');
+  const value = Number(rawVal) || 0;
+  return `<td class="num" title="${formatNumber(value)} views"><span class="num-val views-val">${shortenNumber(value)}</span></td>`;
+}
+
+function noteInputCellHtml(row) {
   return `
-    <td class="note-cell">
-      <span>${escapeHtml(msg)}</span>
-      ${subParts.length ? `<span class="note-sub">${subParts.join(' • ')}</span>` : ''}
+    <td class="note-input-cell">
+      <textarea class="row-note-input" data-row-id="${row.id}" rows="2" placeholder="Ghi chú...">${escapeHtml(row.note || '')}</textarea>
+    </td>
+  `;
+}
+
+function linksInputCellHtml(row) {
+  return `
+    <td class="links-input-cell">
+      <textarea class="row-links-input" data-row-id="${row.id}" rows="3" placeholder="Dán nhiều link kênh cần note...">${escapeHtml(row.links || '')}</textarea>
     </td>
   `;
 }
@@ -546,7 +565,9 @@ function renderTable() {
           ${statsCellHtml(row, 'likes')}
           ${statsCellHtml(row, 'videos')}
           ${statsCellHtml(row, 'following')}
-          ${noteCellHtml(row)}
+          ${views5CellHtml(row)}
+          ${noteInputCellHtml(row)}
+          ${linksInputCellHtml(row)}
           ${actionCellHtml(row)}
         </tr>
       `;
@@ -706,6 +727,7 @@ function deleteRow(rowId) {
   const rows = getActiveRows();
   const row = rows.find((r) => r.id === rowId);
   if (!row) return;
+  if ((row.note || row.links) && !window.confirm('Kênh này có note/link đã ghi. Xóa kênh khỏi danh sách?')) return;
   state.groups[state.activeGroup] = rows.filter((r) => r.id !== rowId);
   syncTextareaFromRows();
   queuePersist(150);
@@ -759,7 +781,7 @@ function exportCsv() {
   }
   const header = [
     'STT', 'Nhóm', 'Username', 'Nickname', 'Trạng thái', 'Followers', 'Likes', 'Video', 'Following',
-    'Xác minh', 'Riêng tư', 'Ghi chú', 'Nguồn', 'Link', 'Thời gian kiểm tra'
+    'Tổng view 5 video gần nhất', 'Xác minh', 'Riêng tư', 'Note ghi chú', 'Link kênh cần note', 'Thông báo', 'Nguồn', 'Link hồ sơ', 'Thời gian kiểm tra'
   ];
   const lines = rows.map((row, i) => {
     const p = row.result?.profile;
@@ -775,8 +797,11 @@ function exportCsv() {
       p ? p.likes : '',
       p ? p.videos : '',
       p ? p.following : '',
+      row.result?.recentViews5 ?? '',
       p?.verified ? 'Có' : 'Không',
       p?.private ? 'Có' : 'Không',
+      row.note || '',
+      row.links || '',
       row.result?.message || '',
       SOURCE_LABEL[row.result?.source] || row.result?.source || '',
       username ? `https://www.tiktok.com/@${username}` : '',
@@ -805,6 +830,9 @@ function exportJson() {
       message: row.result?.message || '',
       source: row.result?.source || '',
       checkedAt: row.result?.checkedAt || '',
+      recentViews5: row.result?.recentViews5 ?? null,
+      note: row.note || '',
+      links: row.links || '',
       profile: row.result?.profile || null
     }))
   };
@@ -909,6 +937,16 @@ function bindEvents() {
     if (deleteBtn) {
       deleteRow(Number(deleteBtn.dataset.rowId));
     }
+  });
+
+  $('resultsBody').addEventListener('input', (e) => {
+    const target = e.target;
+    if (!target.classList.contains('row-note-input') && !target.classList.contains('row-links-input')) return;
+    const row = getActiveRows().find((r) => r.id === Number(target.dataset.rowId));
+    if (!row) return;
+    if (target.classList.contains('row-note-input')) row.note = target.value;
+    else row.links = target.value;
+    queuePersist(600);
   });
 
   $('accountsInput').addEventListener('keydown', (e) => {
