@@ -485,6 +485,18 @@ function sanitizeNullableNumber(value) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+function sanitizeHistorySnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  return {
+    checkedAt: String(snap.checkedAt || '').slice(0, 40),
+    followers: sanitizeNullableNumber(snap.followers),
+    likes: sanitizeNullableNumber(snap.likes),
+    videos: sanitizeNullableNumber(snap.videos),
+    following: sanitizeNullableNumber(snap.following),
+    recentViews5: sanitizeNullableNumber(snap.recentViews5)
+  };
+}
+
 function sanitizeSavedProfile(profile) {
   if (!profile || typeof profile !== 'object') return null;
   const username = String(profile.username || '').trim().slice(0, 64);
@@ -509,6 +521,9 @@ function sanitizeSavedRow(item) {
   if (!raw) return null;
   const note = String(item.note || '').slice(0, 2000);
   const links = String(item.links || '').slice(0, 8000);
+  const history = Array.isArray(item.history)
+    ? item.history.map(sanitizeHistorySnapshot).filter(Boolean).slice(-100)
+    : [];
   let status = VALID_STATUSES.has(item.status) ? item.status : 'pending';
   if (status === 'checking') status = 'pending';
   const result = item.result && typeof item.result === 'object'
@@ -531,7 +546,8 @@ function sanitizeSavedRow(item) {
       status: 'pending',
       result: null,
       note,
-      links
+      links,
+      history
     };
   }
   return {
@@ -540,7 +556,8 @@ function sanitizeSavedRow(item) {
     status,
     result,
     note,
-    links
+    links,
+    history
   };
 }
 
@@ -661,8 +678,13 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, saved);
     }
 
+    if (pathname === '/api/history' && req.method === 'GET') {
+      const saved = await readSavedChannels();
+      return sendJson(res, 200, { exportedAt: new Date().toISOString(), groups: saved.groups });
+    }
+
     if (pathname === '/api/channels' && (req.method === 'PUT' || req.method === 'POST')) {
-      const rawBody = await readBody(req, 2_000_000);
+      const rawBody = await readBody(req, 5_000_000);
       const body = rawBody ? JSON.parse(rawBody) : {};
       const saved = await writeSavedChannels(body.groups || body);
       return sendJson(res, 200, { ok: true, ...saved });

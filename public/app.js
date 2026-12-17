@@ -131,6 +131,48 @@ function parseAccountLines(text) {
   return accounts;
 }
 
+function numOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  return {
+    checkedAt: String(snap.checkedAt || ''),
+    followers: numOrNull(snap.followers),
+    likes: numOrNull(snap.likes),
+    videos: numOrNull(snap.videos),
+    following: numOrNull(snap.following),
+    recentViews5: numOrNull(snap.recentViews5)
+  };
+}
+
+function snapshotFromResult(result) {
+  if (!result || !result.profile) return null;
+  const p = result.profile;
+  return {
+    checkedAt: String(result.checkedAt || ''),
+    followers: numOrNull(p.followers),
+    likes: numOrNull(p.likes),
+    videos: numOrNull(p.videos),
+    following: numOrNull(p.following),
+    recentViews5: numOrNull(result.recentViews5)
+  };
+}
+
+function normalizeHistory(item, result) {
+  const arr = Array.isArray(item?.history)
+    ? item.history.map(normalizeSnapshot).filter(Boolean)
+    : [];
+  if (arr.length === 0 && result?.profile) {
+    const seed = snapshotFromResult(result);
+    if (seed) arr.push(seed);
+  }
+  return arr.slice(-100);
+}
+
 function getActiveRows() {
   return state.groups[state.activeGroup] || [];
 }
@@ -179,7 +221,8 @@ function hydrateGroups(rawGroups) {
         status: result ? result.status : (status === 'pending' ? 'pending' : status),
         result,
         note: String(item.note || ''),
-        links: String(item.links || '')
+        links: String(item.links || ''),
+        history: normalizeHistory(item, result)
       });
       if (rows.length >= MAX_ACCOUNTS) break;
     }
@@ -195,7 +238,8 @@ function serializeRow(row) {
     status,
     result: status === 'pending' ? null : row.result || null,
     note: row.note || '',
-    links: row.links || ''
+    links: row.links || '',
+    history: Array.isArray(row.history) ? row.history.slice(-100) : []
   };
 }
 
@@ -329,7 +373,8 @@ function syncRowsFromTextarea() {
       status: 'pending',
       result: null,
       note: '',
-      links: ''
+      links: '',
+      history: []
     };
   });
   state.groups[state.activeGroup] = rows;
@@ -472,29 +517,61 @@ function channelCellHtml(row) {
   `;
 }
 
-function statsCellHtml(row, key) {
-  const profile = row.result?.profile;
-  const s = row.status || 'pending';
-  if (!profile || (s !== 'ok' && s !== 'private')) {
-    return '<td class="num"><span class="num-val dim">—</span></td>';
+function getMetricValue(row, key) {
+  let value = null;
+  if (key === 'recentViews5') value = numOrNull(row.result?.recentViews5);
+  else if (row.result?.profile) value = numOrNull(row.result.profile[key]);
+  if (value !== null) return value;
+  const history = Array.isArray(row.history) ? row.history : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const hv = numOrNull(history[i][key]);
+    if (hv !== null) return hv;
   }
-  const rawVal = profile[key];
-  if (rawVal === null || rawVal === undefined) {
-    return '<td class="num"><span class="num-val dim">—</span></td>';
-  }
-  const value = Number(rawVal) || 0;
-  const title = formatNumber(value);
-  return `<td class="num" title="${title}"><span class="num-val">${shortenNumber(value)}</span></td>`;
+  return null;
 }
 
-function views5CellHtml(row) {
-  const s = row.status || 'pending';
-  const rawVal = row.result?.recentViews5;
-  if ((s !== 'ok' && s !== 'private') || rawVal === null || rawVal === undefined) {
-    return '<td class="num"><span class="num-val dim">—</span></td>';
+function getMetricDelta(row, key) {
+  const history = Array.isArray(row.history) ? row.history : [];
+  let currIdx = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (numOrNull(history[i][key]) !== null) {
+      currIdx = i;
+      break;
+    }
+  }
+  if (currIdx <= 0) return null;
+  const curr = numOrNull(history[currIdx][key]);
+  for (let i = currIdx - 1; i >= 0; i--) {
+    const prev = numOrNull(history[i][key]);
+    if (prev !== null) return curr - prev;
+  }
+  return null;
+}
+
+function metricCellHtml(row, key, label) {
+  const rawVal = getMetricValue(row, key);
+  if (rawVal === null || rawVal === undefined) {
+    return '<td class="num metric-cell"><span class="num-val dim">—</span></td>';
   }
   const value = Number(rawVal) || 0;
-  return `<td class="num" title="${formatNumber(value)} views"><span class="num-val views-val">${shortenNumber(value)}</span></td>`;
+  const delta = getMetricDelta(row, key);
+  let deltaHtml = '';
+  let title = `${label}: ${formatNumber(value)}`;
+  if (delta !== null) {
+    const cls = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
+    const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
+    const abs = Math.abs(delta);
+    deltaHtml = `<span class="metric-delta ${cls}" title="So với lần kiểm tra trước">${sign}${formatNumber(abs)}</span>`;
+    title += ` (lần trước: ${formatNumber(value - delta)})`;
+  }
+  return `
+    <td class="num metric-cell" title="${escapeHtml(title)}">
+      <div class="metric-stack">
+        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${shortenNumber(value)}</span>
+        ${deltaHtml}
+      </div>
+    </td>
+  `;
 }
 
 function noteInputCellHtml(row) {
@@ -561,11 +638,11 @@ function renderTable() {
           <td class="col-index">${i + 1}</td>
           <td>${channelCellHtml(row)}</td>
           <td>${statusBadgeHtml(row)}</td>
-          ${statsCellHtml(row, 'followers')}
-          ${statsCellHtml(row, 'likes')}
-          ${statsCellHtml(row, 'videos')}
-          ${statsCellHtml(row, 'following')}
-          ${views5CellHtml(row)}
+          ${metricCellHtml(row, 'followers', 'Followers')}
+          ${metricCellHtml(row, 'likes', 'Likes')}
+          ${metricCellHtml(row, 'videos', 'Video')}
+          ${metricCellHtml(row, 'following', 'Following')}
+          ${metricCellHtml(row, 'recentViews5', 'Tổng view 5 video gần nhất')}
           ${noteInputCellHtml(row)}
           ${linksInputCellHtml(row)}
           ${actionCellHtml(row)}
@@ -613,11 +690,39 @@ async function fetchCheck(raw, force = true) {
 }
 
 function applyResult(row, data) {
-  row.result = data;
+  const prevResult = row.result;
+  const prevProfile = prevResult?.profile;
+  const prevViews5 = prevResult?.recentViews5;
+  const nextResult = { ...(data || {}) };
+  if (!nextResult.profile && prevProfile) {
+    nextResult.profile = prevProfile;
+    if (nextResult.recentViews5 === null || nextResult.recentViews5 === undefined) {
+      nextResult.recentViews5 = prevViews5 ?? null;
+    }
+  } else if (nextResult.profile && prevProfile) {
+    nextResult.profile = { ...nextResult.profile };
+    for (const key of ['followers', 'following', 'likes', 'videos', 'avatar', 'signature', 'verified', 'private']) {
+      if (nextResult.profile[key] === null || nextResult.profile[key] === undefined) {
+        nextResult.profile[key] = prevProfile[key];
+      }
+    }
+    if (nextResult.recentViews5 === null || nextResult.recentViews5 === undefined) {
+      nextResult.recentViews5 = prevViews5 ?? null;
+    }
+  }
+  row.result = nextResult;
   row.status = normalizeStatus(data?.status || 'error');
   if (row.status === 'pending') row.status = 'error';
   if (data?.username) row.username = data.username;
   if (data?.profile?.username) row.username = data.profile.username;
+
+  const snapshot = snapshotFromResult(data);
+  const hasMetric = snapshot && ['followers', 'likes', 'videos', 'following', 'recentViews5'].some((k) => snapshot[k] !== null);
+  if (hasMetric) {
+    row.history = Array.isArray(row.history) ? row.history : [];
+    row.history.push(snapshot);
+    if (row.history.length > 100) row.history = row.history.slice(-100);
+  }
 }
 
 function setGroupSwitchDisabled(disabled) {
@@ -833,6 +938,7 @@ function exportJson() {
       recentViews5: row.result?.recentViews5 ?? null,
       note: row.note || '',
       links: row.links || '',
+      history: Array.isArray(row.history) ? row.history : [],
       profile: row.result?.profile || null
     }))
   };
