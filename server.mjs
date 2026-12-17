@@ -734,7 +734,13 @@ const server = http.createServer(async (req, res) => {
           out.push({ name, error: err?.message || String(err) });
         }
       }
-      return sendJson(res, 200, { username, checkedAt: new Date().toISOString(), targets: out });
+      return sendJson(res, 200, {
+        username,
+        checkedAt: new Date().toISOString(),
+        embedCheck: await checkViaTikTokEmbed(username),
+        profileCheck: await checkViaTikTok(username),
+        targets: out
+      });
     }
 
     if (pathname === '/api/check' && req.method === 'GET') {
