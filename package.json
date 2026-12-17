@@ -1,0 +1,15 @@
+{
+  "name": "tiktok-channel-checker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Công cụ kiểm tra hàng loạt kênh TikTok (tối đa 50 acc mỗi lượt) với giao diện xanh lá.",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

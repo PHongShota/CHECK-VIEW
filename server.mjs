@@ -1,0 +1,563 @@
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const PORT = Number(process.env.PORT) || 3000;
+const MAX_ACCOUNTS = 50;
+const USERNAME_RE = /^[a-zA-Z0-9._]{1,24}$/;
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const CACHE_TTL_MS = 3 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 13000;
+const resultCache = new Map();
+const inflight = new Map();
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon'
+};
+
+function compactNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function extractUsername(raw) {
+  let text = String(raw ?? '').trim();
+  if (!text) return null;
+  text = text.replace(/^(https?:\/\/)?(www\.|m\.)?/i, '');
+  const atMatch = text.match(/tiktok\.com\/@([a-zA-Z0-9._]+)/i);
+  if (atMatch) return atMatch[1].toLowerCase();
+  if (/^(vm|vt)\.tiktok\.com\//i.test(text)) return { shortLink: `https://${text}` };
+  text = text.replace(/^@+/, '').split(/[/?#\s]/)[0];
+  if (!text) return null;
+  if (!USERNAME_RE.test(text)) return null;
+  return text.toLowerCase();
+}
+
+async function resolveShortLink(link) {
+  try {
+    const res = await fetchWithTimeout(link, { method: 'GET', redirect: 'follow', headers: browserHeaders() }, 10000);
+    const finalUrl = res.url || '';
+    const m = finalUrl.match(/tiktok\.com\/@([a-zA-Z0-9._]+)/i);
+    if (m) return m[1].toLowerCase();
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function browserHeaders(extra = {}) {
+  return {
+    'User-Agent': UA,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Cache-Control': 'no-cache',
+    Pragma: 'no-cache',
+    ...extra
+  };
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractScriptJson(html, id) {
+  const re = new RegExp(
+    `<script[^>]*id=["']${id}["'][^>]*>([\\s\\S]*?)<\\/script>`,
+    'i'
+  );
+  const m = html.match(re);
+  if (!m) return null;
+  try {
+    return JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeProfile(user, stats, fallbackUsername) {
+  if (!user) return null;
+  const username = String(user.uniqueId || user.unique_id || fallbackUsername || '').replace(/^@/, '');
+  if (!username) return null;
+  const nickname = String(user.nickname || username);
+  const avatar = String(
+    user.avatarLarger ||
+      user.avatar_larger ||
+      user.avatarMedium ||
+      user.avatar_medium ||
+      user.avatarThumbUrl ||
+      user.avatarThumb ||
+      user.avatar_thumb ||
+      user.avatar ||
+      ''
+  );
+  const isPrivate = Boolean(user.privateAccount ?? user.private_account ?? user.secret);
+  const rawVideoCount = stats?.videoCount ?? stats?.video_count;
+  return {
+    username,
+    nickname,
+    avatar,
+    verified: Boolean(user.verified),
+    private: isPrivate,
+    signature: String(user.signature || ''),
+    followers: compactNumber(stats?.followerCount ?? stats?.follower_count),
+    following: compactNumber(stats?.followingCount ?? stats?.following_count),
+    likes: compactNumber(stats?.heartCount ?? stats?.heart ?? stats?.heart_count),
+    videos: rawVideoCount === undefined || rawVideoCount === null ? null : compactNumber(rawVideoCount)
+  };
+}
+
+function parseEmbedHtml(html, fallbackUsername) {
+  const state = extractScriptJson(html, '__FRONTITY_CONNECT_STATE__');
+  if (!state) return null;
+  const data = state.state?.source?.data || state.source?.data || {};
+  const key = Object.keys(data).find((k) => k.startsWith('/embed/@')) || `/embed/@${fallbackUsername}`;
+  const entry = data[key];
+  if (!entry) return null;
+  const ui = entry.userInfo || {};
+  if (entry.isError || !ui.id) {
+    const code = Number(entry.errorCode);
+    if (entry.isError && [10202, 10221, 10222].includes(code)) {
+      return { notFound: true, errorCode: code };
+    }
+    if (Number(entry.errorStatus) === 404) return { notFound: true, errorCode: code };
+    return { error: true, errorCode: code, errorStatus: entry.errorStatus };
+  }
+  const profile = normalizeProfile(
+    {
+      uniqueId: ui.uniqueId || fallbackUsername,
+      nickname: ui.nickname,
+      avatarThumbUrl: ui.avatarThumbUrl || ui.avatarLarger || ui.avatarMedium,
+      verified: ui.verified,
+      privateAccount: ui.privateAccount,
+      signature: ui.signature
+    },
+    {
+      followerCount: ui.followerCount,
+      followingCount: ui.followingCount,
+      heartCount: ui.heartCount,
+      videoCount: ui.videoCount
+    },
+    fallbackUsername
+  );
+  if (!profile) return { error: true, errorCode: Number(ui.code) || 0 };
+  return { profile };
+}
+
+async function checkViaTikTokEmbed(username) {
+  const url = `https://www.tiktok.com/embed/@${encodeURIComponent(username)}`;
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      { headers: browserHeaders({ Referer: `https://www.tiktok.com/@${username}` }), redirect: 'follow' },
+      REQUEST_TIMEOUT_MS
+    );
+    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+    if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
+    const html = await res.text();
+    const parsed = parseEmbedHtml(html, username);
+    if (parsed?.profile) {
+      const profile = parsed.profile;
+      return {
+        status: profile.private ? 'private' : 'ok',
+        message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+        profile,
+        source: 'tiktok'
+      };
+    }
+    if (parsed?.notFound || res.status === 400) {
+      return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+    }
+    return { blocked: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
+  } catch (err) {
+    return { blocked: true, reason: err?.name === 'AbortError' ? 'Hết thời gian chờ TikTok' : 'Không kết nối được TikTok' };
+  }
+}
+
+function parseProfileHtml(html, fallbackUsername) {
+  const universal = extractScriptJson(html, '__UNIVERSAL_DATA_FOR_REHYDRATION__');
+  if (universal) {
+    const scope = universal.__DEFAULT_SCOPE__ || universal;
+    const detail = scope['webapp.user-detail'] || universal['webapp.user-detail'];
+    if (detail) {
+      const statusCode = Number(detail.statusCode);
+      const user = detail.userInfo?.user || detail.user;
+      const stats = detail.userInfo?.stats || detail.stats;
+      const profile = normalizeProfile(user, stats, fallbackUsername);
+      if (profile) {
+        return { profile, statusCode };
+      }
+      if (statusCode && statusCode !== 0) {
+        return { profile: null, statusCode, statusMessage: detail.statusMsg || detail.message || '' };
+      }
+    }
+  }
+
+  const sigi = extractScriptJson(html, 'SIGI_STATE');
+  if (sigi?.UserModule?.users) {
+    const users = sigi.UserModule.users;
+    const entry =
+      users[fallbackUsername] ||
+      Object.values(users).find((u) => u?.user?.uniqueId || u?.uniqueId) ||
+      null;
+    if (entry) {
+      const user = entry.user || entry;
+      const stats = entry.stats || sigi.UserModule.stats?.[user.id] || {};
+      const profile = normalizeProfile(user, stats, fallbackUsername);
+      if (profile) return { profile, statusCode: 0 };
+    }
+  }
+  return null;
+}
+
+function detectPageMessage(html) {
+  const lower = String(html || '').toLowerCase();
+  if (
+    lower.includes("couldn't find this account") ||
+    lower.includes('could not find this account') ||
+    lower.includes('không thể tìm thấy tài khoản') ||
+    lower.includes('tài khoản này không tồn tại')
+  ) {
+    return 'not_found';
+  }
+  if (
+    lower.includes('account is currently unavailable') ||
+    lower.includes('this account has been banned') ||
+    lower.includes('tài khoản đã bị khóa') ||
+    lower.includes('tài khoản bị đình chỉ')
+  ) {
+    return 'banned';
+  }
+  return null;
+}
+
+async function checkViaTikTok(username) {
+  const url = `https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`;
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      { headers: browserHeaders({ Referer: 'https://www.tiktok.com/' }), redirect: 'follow' },
+      REQUEST_TIMEOUT_MS
+    );
+    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+    if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
+    if (!res.ok) return { blocked: true, reason: `TikTok trả về mã ${res.status}` };
+    const html = await res.text();
+    const parsed = parseProfileHtml(html, username);
+    if (parsed?.profile) {
+      const profile = parsed.profile;
+      return {
+        status: profile.private ? 'private' : 'ok',
+        message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+        profile,
+        source: 'tiktok'
+      };
+    }
+    if (parsed?.statusCode && parsed.statusCode !== 0) {
+      if (parsed.statusCode === 10202) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+      return {
+        blocked: true,
+        reason: `TikTok báo mã ${parsed.statusCode}${parsed.statusMessage ? `: ${parsed.statusMessage}` : ''}`
+      };
+    }
+    const msg = detectPageMessage(html);
+    if (msg === 'not_found') return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+    if (msg === 'banned') return { status: 'banned', message: 'Kênh đã bị khóa / đình chỉ', source: 'tiktok' };
+    return { blocked: true, reason: 'Không đọc được dữ liệu hồ sơ từ TikTok' };
+  } catch (err) {
+    return { blocked: true, reason: err?.name === 'AbortError' ? 'Hết thời gian chờ TikTok' : 'Không kết nối được TikTok' };
+  }
+}
+
+async function checkViaTikwm(username) {
+  const url = `https://tikwm.com/api/user/info?unique_id=${encodeURIComponent(username)}`;
+  try {
+    const res = await fetchWithTimeout(url, { headers: browserHeaders({ Accept: 'application/json' }) }, 12000);
+    if (!res.ok) return null;
+    const json = await res.json().catch(() => null);
+    if (!json) return null;
+    if (Number(json.code) === 0 && json.data) {
+      const user = json.data.user || json.data;
+      const stats = json.data.stats || user.stats || {};
+      const profile = normalizeProfile(user, stats, username);
+      if (profile) {
+        return {
+          status: profile.private ? 'private' : 'ok',
+          message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+          profile,
+          source: 'tikwm'
+        };
+      }
+    }
+    const msg = String(json.msg || json.message || '').toLowerCase();
+    if (msg.includes('not found') || msg.includes('not exist') || msg.includes('không tồn tại')) {
+      return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tikwm' };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkViaOEmbed(username) {
+  const target = encodeURIComponent(`https://www.tiktok.com/@${username}`);
+  try {
+    const res = await fetchWithTimeout(
+      `https://www.tiktok.com/oembed?url=${target}`,
+      { headers: browserHeaders({ Accept: 'application/json' }) },
+      10000
+    );
+    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'oembed' };
+    if (!res.ok) return null;
+    const json = await res.json().catch(() => null);
+    if (!json?.author_name) return null;
+    return {
+      status: 'ok',
+      message: 'Kênh tồn tại (dữ liệu giới hạn)',
+      profile: {
+        username,
+        nickname: json.author_name,
+        avatar: json.thumbnail_url || '',
+        verified: false,
+        private: false,
+        signature: '',
+        followers: null,
+        following: null,
+        likes: null,
+        videos: null
+      },
+      source: 'oembed',
+      limited: true
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function checkAccount(rawInput, { force = false } = {}) {
+  const raw = String(rawInput ?? '').trim();
+  const checkedAt = new Date().toISOString();
+  if (!raw) {
+    return { input: raw, username: '', status: 'invalid', message: 'Đầu vào trống', profile: null, checkedAt };
+  }
+
+  let extracted = extractUsername(raw);
+  if (extracted && typeof extracted === 'object' && extracted.shortLink) {
+    const resolved = await resolveShortLink(extracted.shortLink);
+    if (!resolved) {
+      return {
+        input: raw,
+        username: '',
+        status: 'invalid',
+        message: 'Không đọc được link rút gọn TikTok',
+        profile: null,
+        checkedAt
+      };
+    }
+    extracted = resolved;
+  }
+  if (!extracted || typeof extracted !== 'string') {
+    return {
+      input: raw,
+      username: '',
+      status: 'invalid',
+      message: 'Username TikTok không hợp lệ',
+      profile: null,
+      checkedAt
+    };
+  }
+  const username = extracted;
+
+  const cached = resultCache.get(username);
+  if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    return { ...cached.data, input: raw, cached: true };
+  }
+  if (!force && inflight.has(username)) {
+    const data = await inflight.get(username);
+    return { ...data, input: raw, cached: true };
+  }
+
+  const task = (async () => {
+    let result = await checkViaTikTokEmbed(username);
+    if (result?.blocked) {
+      const primaryReason = result.reason;
+      const profileResult = await checkViaTikTok(username);
+      if (profileResult && !profileResult.blocked && profileResult.status) {
+        result = profileResult;
+      } else {
+        const fallbacks = [await checkViaTikwm(username), await checkViaOEmbed(username)];
+        const usable = fallbacks.find((r) => r && r.status && !r.blocked);
+        if (usable) {
+          result = usable;
+        } else {
+          result = {
+            status: 'error',
+            message: primaryReason || 'Không thể kiểm tra kênh lúc này',
+            profile: null,
+            source: 'tiktok'
+          };
+        }
+      }
+    }
+    const data = {
+      input: raw,
+      username: result.profile?.username || username,
+      status: result.status || 'error',
+      message: result.message || '',
+      profile: result.profile || null,
+      source: result.source || 'tiktok',
+      limited: Boolean(result.limited),
+      checkedAt: new Date().toISOString()
+    };
+    resultCache.set(username, { at: Date.now(), data });
+    if (resultCache.size > 4000) {
+      const oldestKey = resultCache.keys().next().value;
+      resultCache.delete(oldestKey);
+    }
+    return data;
+  })();
+
+  inflight.set(username, task);
+  try {
+    return await task;
+  } finally {
+    inflight.delete(username);
+  }
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  });
+  res.end(body);
+}
+
+function readBody(req, limit = 200_000) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('Payload quá lớn'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function serveStatic(req, res, pathname) {
+  let relative = pathname === '/' ? '/index.html' : pathname;
+  try {
+    relative = decodeURIComponent(relative);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  const target = path.normalize(path.join(PUBLIC_DIR, relative));
+  if (!target.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+  try {
+    const data = await readFile(target);
+    const ext = path.extname(target).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
+    });
+    res.end(data);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = url.pathname;
+
+    if (pathname === '/api/health' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS });
+    }
+
+    if (pathname === '/api/check' && req.method === 'GET') {
+      const username = url.searchParams.get('username') || '';
+      const force = url.searchParams.get('force') === '1';
+      if (!username.trim()) return sendJson(res, 400, { error: 'Thiếu tham số username' });
+      const result = await checkAccount(username, { force });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/check' && req.method === 'POST') {
+      const rawBody = await readBody(req);
+      const body = rawBody ? JSON.parse(rawBody) : {};
+      const username = body.username || body.account || '';
+      if (!String(username).trim()) return sendJson(res, 400, { error: 'Thiếu username' });
+      const result = await checkAccount(username, { force: Boolean(body.force) });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/check-batch' && req.method === 'POST') {
+      const rawBody = await readBody(req);
+      const body = rawBody ? JSON.parse(rawBody) : {};
+      const accounts = Array.isArray(body.accounts) ? body.accounts.slice(0, MAX_ACCOUNTS) : [];
+      if (accounts.length === 0) return sendJson(res, 400, { error: 'Danh sách accounts trống' });
+      const concurrency = Math.max(1, Math.min(10, Number(body.concurrency) || 5));
+      const results = new Array(accounts.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < accounts.length) {
+          const index = cursor++;
+          results[index] = await checkAccount(accounts[index], { force: Boolean(body.force) });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, worker));
+      return sendJson(res, 200, { results, checkedAt: new Date().toISOString() });
+    }
+
+    if (pathname.startsWith('/api/')) {
+      return sendJson(res, 404, { error: 'API không tồn tại' });
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end('Method Not Allowed');
+      return;
+    }
+    return await serveStatic(req, res, pathname);
+  } catch (err) {
+    console.error('[error]', err);
+    if (!res.headersSent) sendJson(res, 500, { error: 'Lỗi máy chủ nội bộ' });
+    else res.end();
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`TikTok Channel Checker đang chạy tại http://localhost:${PORT}`);
+});

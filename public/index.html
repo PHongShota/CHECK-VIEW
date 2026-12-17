@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#15803d">
+  <title>TikTok Channel Checker — Kiểm tra kênh TikTok hàng loạt</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="bg-decor bg-decor-1"></div>
+  <div class="bg-decor bg-decor-2"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="m9 12 2 2 4-4"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>TikTok Channel Checker</h1>
+          <p>Kiểm tra nhanh tới 50 kênh TikTok cùng lúc — trạng thái, followers, likes, video</p>
+        </div>
+      </div>
+      <div class="topbar-status">
+        <span id="servicePill" class="service-pill"><span class="dot"></span><span id="serviceText">Sẵn sàng</span></span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card input-card">
+      <div class="card-head">
+        <div>
+          <h2>Danh sách kênh cần kiểm tra</h2>
+          <p class="muted">Mỗi dòng 1 username hoặc link kênh TikTok. Hỗ trợ dạng <code>@username</code>, <code>username</code> hoặc <code>https://www.tiktok.com/@username</code>.</p>
+        </div>
+        <span id="inputCounter" class="counter-chip">0 / 50 kênh</span>
+      </div>
+
+      <textarea id="accountsInput" class="accounts-input" spellcheck="false" placeholder="VD:&#10;@tiktok&#10;https://www.tiktok.com/@mrbeast&#10;khaby.lame"></textarea>
+
+      <div class="input-actions">
+        <button id="btnStart" class="btn btn-primary" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+          <span>Kiểm tra tất cả</span>
+        </button>
+        <button id="btnRetryFailed" class="btn btn-soft" type="button" disabled>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+          <span>Kiểm tra lại lỗi</span>
+        </button>
+        <button id="btnExample" class="btn btn-ghost" type="button">Nạp ví dụ</button>
+        <button id="btnClear" class="btn btn-ghost" type="button">Xóa danh sách</button>
+        <div class="input-actions-right">
+          <button id="btnExportCsv" class="btn btn-outline" type="button" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            <span>Xuất CSV</span>
+          </button>
+          <button id="btnExportJson" class="btn btn-outline" type="button" disabled>JSON</button>
+        </div>
+      </div>
+
+      <div id="progressBox" class="progress-box hidden">
+        <div class="progress-info">
+          <span id="progressLabel">Đang kiểm tra...</span>
+          <strong id="progressCount">0 / 0</strong>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-bar" style="width:0%"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats-grid" aria-label="Tổng quan kết quả">
+      <div class="stat-card stat-total">
+        <div class="stat-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+        </div>
+        <div>
+          <span class="stat-label">Tổng kênh</span>
+          <strong id="statTotal">0</strong>
+        </div>
+      </div>
+      <div class="stat-card stat-ok">
+        <div class="stat-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+        </div>
+        <div>
+          <span class="stat-label">Hoạt động</span>
+          <strong id="statOk">0</strong>
+        </div>
+      </div>
+      <div class="stat-card stat-private">
+        <div class="stat-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+        </div>
+        <div>
+          <span class="stat-label">Riêng tư</span>
+          <strong id="statPrivate">0</strong>
+        </div>
+      </div>
+      <div class="stat-card stat-issue">
+        <div class="stat-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>
+        </div>
+        <div>
+          <span class="stat-label">Không tồn tại / lỗi</span>
+          <strong id="statIssue">0</strong>
+        </div>
+      </div>
+      <div class="stat-card stat-pending">
+        <div class="stat-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+        </div>
+        <div>
+          <span class="stat-label">Đang chờ / đang check</span>
+          <strong id="statPending">0</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="card results-card">
+      <div class="results-head">
+        <div class="filter-tabs" id="filterTabs" role="tablist">
+          <button class="filter-tab active" data-filter="all" type="button">Tất cả <span class="tab-count" id="countAll">0</span></button>
+          <button class="filter-tab" data-filter="ok" type="button">Hoạt động <span class="tab-count" id="countOk">0</span></button>
+          <button class="filter-tab" data-filter="private" type="button">Riêng tư <span class="tab-count" id="countPrivate">0</span></button>
+          <button class="filter-tab" data-filter="issue" type="button">Lỗi / không tồn tại <span class="tab-count" id="countIssue">0</span></button>
+        </div>
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input id="searchInput" type="search" placeholder="Tìm username, tên kênh, ghi chú...">
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="results-table">
+          <thead>
+            <tr>
+              <th class="col-index">#</th>
+              <th>Kênh TikTok</th>
+              <th>Trạng thái</th>
+              <th class="num">Followers</th>
+              <th class="num">Likes</th>
+              <th class="num">Video</th>
+              <th class="num">Following</th>
+              <th>Ghi chú</th>
+              <th class="col-action">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="resultsBody"></tbody>
+        </table>
+        <div id="emptyState" class="empty-state">
+          <div class="empty-illustration" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+          </div>
+          <h3>Chưa có kết quả kiểm tra</h3>
+          <p>Dán danh sách kênh TikTok ở ô phía trên rồi bấm <strong>Kiểm tra tất cả</strong>. Kết quả sẽ hiện dần theo từng kênh.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Dữ liệu hiển thị công khai từ TikTok. Kết quả có thể thay đổi theo thời điểm — bấm kiểm tra lại để cập nhật.</span>
+    </footer>
+  </main>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
