@@ -708,16 +708,20 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/diag' && req.method === 'GET') {
       const username = (url.searchParams.get('username') || '').replace(/^@+/, '').trim();
       if (!username) return sendJson(res, 400, { error: 'Thiếu username' });
-      const targets = [
+      const out = [];
+      const baseTargets = [
         ['embed', `https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`],
         ['embed-v2', `https://www.tiktok.com/embed/v2/@${encodeURIComponent(username)}?lang=en`],
         ['profile', `https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`],
         ['oembed', `https://www.tiktok.com/oembed?url=${encodeURIComponent(`https://www.tiktok.com/@${username}`)}`]
       ];
-      const out = [];
-      for (const [name, target] of targets) {
+      const jinaTarget = `https://r.jina.ai/https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`;
+      for (const [name, target, extraHeaders] of [
+        ...baseTargets.map(([n, t]) => [n, t, {}]),
+        ['jina-html', jinaTarget, { 'X-Return-Format': 'html' }]
+      ]) {
         try {
-          const res = await fetchWithTimeout(target, { headers: browserHeaders({ Referer: 'https://www.tiktok.com/' }), redirect: 'follow' }, 12000);
+          const res = await fetchWithTimeout(target, { headers: { ...browserHeaders({ Referer: 'https://www.tiktok.com/' }), ...extraHeaders }, redirect: 'follow' }, 25000);
           const text = await res.text();
           out.push({
             name,
