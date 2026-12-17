@@ -32,11 +32,36 @@
   </header>
 
   <main class="container">
+    <section class="group-switch" id="groupSwitch" aria-label="Chọn nhóm kênh">
+      <button class="group-tab active" data-group="BKT" type="button">
+        <span class="group-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+        </span>
+        <span class="group-info">
+          <strong>BKT</strong>
+          <span id="groupCountBKT">0 kênh đã lưu</span>
+        </span>
+      </button>
+      <button class="group-tab" data-group="Mexico" type="button">
+        <span class="group-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18"></path><path d="M12 3a15 15 0 0 1 0 18"></path><path d="M12 3a15 15 0 0 0 0 18"></path></svg>
+        </span>
+        <span class="group-info">
+          <strong>Mexico</strong>
+          <span id="groupCountMexico">0 kênh đã lưu</span>
+        </span>
+      </button>
+      <div class="save-status" id="saveStatus">
+        <span class="dot"></span>
+        <span id="saveStatusText">Đang tải dữ liệu đã lưu...</span>
+      </div>
+    </section>
+
     <section class="card input-card">
       <div class="card-head">
         <div>
-          <h2>Danh sách kênh cần kiểm tra</h2>
-          <p class="muted">Mỗi dòng 1 username hoặc link kênh TikTok. Hỗ trợ dạng <code>@username</code>, <code>username</code> hoặc <code>https://www.tiktok.com/@username</code>.</p>
+          <h2>Danh sách kênh — <span id="inputGroupName" class="group-name-tag">BKT</span></h2>
+          <p class="muted">Mỗi dòng 1 username hoặc link kênh TikTok. Hỗ trợ dạng <code>@username</code>, <code>username</code> hoặc <code>https://www.tiktok.com/@username</code>. Danh sách và kết quả được tự động ghi nhớ theo từng mục.</p>
         </div>
         <span id="inputCounter" class="counter-chip">0 / 50 kênh</span>
       </div>
@@ -53,7 +78,7 @@
           <span>Kiểm tra lại lỗi</span>
         </button>
         <button id="btnExample" class="btn btn-ghost" type="button">Nạp ví dụ</button>
-        <button id="btnClear" class="btn btn-ghost" type="button">Xóa danh sách</button>
+        <button id="btnClear" class="btn btn-ghost" type="button">Xóa mục này</button>
         <div class="input-actions-right">
           <button id="btnExportCsv" class="btn btn-outline" type="button" disabled>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
@@ -164,7 +189,7 @@
     </section>
 
     <footer class="footer">
-      <span>Dữ liệu hiển thị công khai từ TikTok. Kết quả có thể thay đổi theo thời điểm — bấm kiểm tra lại để cập nhật.</span>
+      <span>Mọi kênh và kết quả kiểm tra được tự động ghi nhớ riêng cho từng mục BKT và Mexico, kể cả khi tải lại trang. Dữ liệu hiển thị công khai từ TikTok và có thể thay đổi theo thời điểm.</span>
     </footer>
   </main>
 

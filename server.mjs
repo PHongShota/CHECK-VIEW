@@ -1,12 +1,16 @@
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
+const DATA_FILE = path.join(DATA_DIR, 'channels.json');
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ACCOUNTS = 50;
+const SAVED_GROUPS = ['BKT', 'Mexico'];
+const VALID_STATUSES = new Set(['pending', 'checking', 'ok', 'private', 'not_found', 'banned', 'invalid', 'error']);
 const USERNAME_RE = /^[a-zA-Z0-9._]{1,24}$/;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -14,6 +18,7 @@ const CACHE_TTL_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 13000;
 const resultCache = new Map();
 const inflight = new Map();
+let writeQueue = Promise.resolve();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -440,6 +445,110 @@ async function checkAccount(rawInput, { force = false } = {}) {
   }
 }
 
+function sanitizeNullableNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function sanitizeSavedProfile(profile) {
+  if (!profile || typeof profile !== 'object') return null;
+  const username = String(profile.username || '').trim().slice(0, 64);
+  if (!username) return null;
+  return {
+    username,
+    nickname: String(profile.nickname || username).slice(0, 200),
+    avatar: String(profile.avatar || '').slice(0, 1200),
+    verified: Boolean(profile.verified),
+    private: Boolean(profile.private),
+    signature: String(profile.signature || '').slice(0, 1024),
+    followers: sanitizeNullableNumber(profile.followers),
+    following: sanitizeNullableNumber(profile.following),
+    likes: sanitizeNullableNumber(profile.likes),
+    videos: sanitizeNullableNumber(profile.videos)
+  };
+}
+
+function sanitizeSavedRow(item) {
+  if (!item || typeof item !== 'object') return null;
+  const raw = String(item.raw || item.input || '').trim().slice(0, 500);
+  if (!raw) return null;
+  let status = VALID_STATUSES.has(item.status) ? item.status : 'pending';
+  if (status === 'checking') status = 'pending';
+  const result = item.result && typeof item.result === 'object'
+    ? {
+        input: String(item.result.input || raw).slice(0, 500),
+        username: String(item.result.username || item.username || '').trim().slice(0, 64),
+        status: VALID_STATUSES.has(item.result.status) && item.result.status !== 'checking' ? item.result.status : status,
+        message: String(item.result.message || '').slice(0, 400),
+        profile: sanitizeSavedProfile(item.result.profile),
+        source: String(item.result.source || '').slice(0, 30),
+        limited: Boolean(item.result.limited),
+        checkedAt: String(item.result.checkedAt || '').slice(0, 40)
+      }
+    : null;
+  if (result && result.status === 'pending') {
+    return {
+      raw,
+      username: String(item.username || result.username || '').trim().slice(0, 64),
+      status: 'pending',
+      result: null
+    };
+  }
+  return {
+    raw,
+    username: String(item.username || result?.username || '').trim().slice(0, 64),
+    status,
+    result
+  };
+}
+
+function sanitizeSavedGroups(input) {
+  const groups = {};
+  for (const group of SAVED_GROUPS) {
+    const list = Array.isArray(input?.[group]) ? input[group] : [];
+    const seen = new Set();
+    const rows = [];
+    for (const item of list) {
+      const row = sanitizeSavedRow(item);
+      if (!row) continue;
+      const key = row.username.toLowerCase() || row.raw.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+      if (rows.length >= MAX_ACCOUNTS) break;
+    }
+    groups[group] = rows;
+  }
+  return groups;
+}
+
+async function readSavedChannels() {
+  try {
+    const raw = await readFile(DATA_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      groups: sanitizeSavedGroups(parsed?.groups || {}),
+      updatedAt: parsed?.updatedAt || null
+    };
+  } catch {
+    return { groups: { BKT: [], Mexico: [] }, updatedAt: null };
+  }
+}
+
+async function writeSavedChannels(inputGroups) {
+  const groups = sanitizeSavedGroups(inputGroups);
+  const updatedAt = new Date().toISOString();
+  writeQueue = writeQueue.catch(() => {}).then(async () => {
+    await mkdir(DATA_DIR, { recursive: true });
+    const tmpFile = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmpFile, JSON.stringify({ updatedAt, groups }, null, 2), 'utf8');
+    await rename(tmpFile, DATA_FILE);
+  });
+  await writeQueue;
+  return { groups, updatedAt };
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -503,7 +612,19 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname;
 
     if (pathname === '/api/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS });
+      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS });
+    }
+
+    if (pathname === '/api/channels' && req.method === 'GET') {
+      const saved = await readSavedChannels();
+      return sendJson(res, 200, saved);
+    }
+
+    if (pathname === '/api/channels' && (req.method === 'PUT' || req.method === 'POST')) {
+      const rawBody = await readBody(req, 2_000_000);
+      const body = rawBody ? JSON.parse(rawBody) : {};
+      const saved = await writeSavedChannels(body.groups || body);
+      return sendJson(res, 200, { ok: true, ...saved });
     }
 
     if (pathname === '/api/check' && req.method === 'GET') {

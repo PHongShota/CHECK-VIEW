@@ -4,13 +4,14 @@ Công cụ web kiểm tra hàng loạt kênh TikTok (tối đa 50 kênh mỗi l�
 
 ## Tính năng
 
-- Nhập tối đa 50 username/link TikTok (hỗ trợ `@username`, `username`, link kênh đầy đủ, link rút gọn `vm.tiktok.com`).
+- Chia danh sách thành 2 mục riêng biệt: **BKT** và **Mexico** (chuyển mục bằng 2 thẻ lớn ở đầu trang).
+- **Tự động ghi nhớ từng kênh và kết quả kiểm tra** cho từng mục: lưu trên máy chủ (`data/channels.json`) và đồng thời lưu dự phòng trong trình duyệt (`localStorage`). Tải lại trang hoặc khởi động lại server vẫn còn nguyên danh sách, trạng thái và số liệu.
+- Nhập tối đa 50 username/link TikTok mỗi mục (hỗ trợ `@username`, `username`, link kênh đầy đủ, link rút gọn `vm.tiktok.com`).
 - Kiểm tra song song 5 kênh mỗi lúc, hiển thị tiến độ và kết quả ngay khi từng kênh xong.
 - Hiển thị trạng thái: Hoạt động, Riêng tư, Không tồn tại, Bị khóa, Không hợp lệ, Lỗi kiểm tra.
 - Thống kê Followers, Likes, Video, Following, avatar, tên kênh, tick xác minh.
-- Lọc theo trạng thái, tìm kiếm, kiểm tra lại từng kênh hoặc kiểm tra lại các kênh lỗi.
-- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON.
-- Tự lưu danh sách đã nhập vào trình duyệt.
+- Lọc theo trạng thái, tìm kiếm, kiểm tra lại từng kênh, xóa từng kênh, kiểm tra lại các kênh lỗi.
+- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục.
 
 ## Chạy local
 
@@ -25,9 +26,16 @@ Mở `http://localhost:3000`.
 ## API
 
 - `GET /api/health`
+- `GET /api/channels` — tải danh sách kênh + kết quả đã lưu của 2 mục BKT/Mexico
+- `PUT /api/channels` — lưu toàn bộ dữ liệu 2 mục, body `{ "groups": { "BKT": [...], "Mexico": [...] } }`
 - `GET /api/check?username=<username|link>&force=1`
 - `POST /api/check` với body `{ "username": "..." }`
 - `POST /api/check-batch` với body `{ "accounts": ["..."], "concurrency": 5 }` (tối đa 50 tài khoản)
+
+## Lưu trữ dữ liệu
+
+- Mặc định dữ liệu lưu tại `data/channels.json` (đổi thư mục bằng biến môi trường `DATA_DIR`).
+- Nếu deploy Render dùng ổ đĩa tạm (free plan), dữ liệu máy chủ có thể reset khi deploy lại; trình duyệt vẫn tự khôi phục từ `localStorage` và đồng bộ lại lên server. Muốn giữ dữ liệu máy chủ lâu dài trên Render, gắn Persistent Disk và đặt `DATA_DIR` trỏ vào thư mục mount.
 
 ## Triển khai
 
