@@ -705,6 +705,38 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...saved });
     }
 
+    if (pathname === '/api/diag' && req.method === 'GET') {
+      const username = (url.searchParams.get('username') || '').replace(/^@+/, '').trim();
+      if (!username) return sendJson(res, 400, { error: 'Thiếu username' });
+      const targets = [
+        ['embed', `https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`],
+        ['embed-v2', `https://www.tiktok.com/embed/v2/@${encodeURIComponent(username)}?lang=en`],
+        ['profile', `https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`],
+        ['oembed', `https://www.tiktok.com/oembed?url=${encodeURIComponent(`https://www.tiktok.com/@${username}`)}`]
+      ];
+      const out = [];
+      for (const [name, target] of targets) {
+        try {
+          const res = await fetchWithTimeout(target, { headers: browserHeaders({ Referer: 'https://www.tiktok.com/' }), redirect: 'follow' }, 12000);
+          const text = await res.text();
+          out.push({
+            name,
+            status: res.status,
+            len: text.length,
+            frontity: text.includes('__FRONTITY_CONNECT_STATE__'),
+            userInfo: text.includes('userInfo'),
+            universal: text.includes('__UNIVERSAL_DATA_FOR_REHYDRATION__'),
+            server: res.headers.get('server') || '',
+            xcache: res.headers.get('x-cache') || '',
+            snip: res.ok && text.length > 2000 ? '' : text.slice(0, 240)
+          });
+        } catch (err) {
+          out.push({ name, error: err?.message || String(err) });
+        }
+      }
+      return sendJson(res, 200, { username, checkedAt: new Date().toISOString(), targets: out });
+    }
+
     if (pathname === '/api/check' && req.method === 'GET') {
       const username = url.searchParams.get('username') || '';
       const force = url.searchParams.get('force') === '1';
