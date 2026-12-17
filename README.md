@@ -13,7 +13,7 @@ Công cụ web kiểm tra hàng loạt kênh TikTok (tối đa 50 kênh mỗi l�
 - **Tổng view 5 video gần nhất** của mỗi kênh (cộng lượt xem 5 video mới nhất lấy từ TikTok).
 - **Giữ lại toàn bộ dữ liệu cũ và hiển thị mức tăng/giảm (+/-)** so với lần kiểm tra trước cho tất cả số liệu (Followers, Likes, Video, Following, Tổng view 5 video). Số liệu hiển thị đầy đủ đến từng đơn vị (không làm tròn K/M), mỗi kênh lưu lịch sử tối đa 100 lần kiểm tra; nếu lần kiểm tra mới bị lỗi thì vẫn giữ nguyên số liệu cũ.
 - Mỗi kênh có **ô Note ghi chú** và **ô Link kênh cần note nhiều dòng** riêng, tự động lưu lại cùng kênh.
-- Kiểm tra lại tự động khi TikTok trả lỗi tạm thời (retry nhiều lần, đổi User-Agent, đối chiếu TikTok embed + trang hồ sơ + oEmbed trước khi kết luận) để tránh báo nhầm kênh đang hoạt động thành "Không tồn tại".
+- Kiểm tra lại tự động khi TikTok trả lỗi tạm thời hoặc chặn theo vùng IP (retry nhiều lần, đổi User-Agent, dùng nguồn đọc dự phòng r.jina.ai, đối chiếu nhiều nguồn trước khi kết luận) để tránh báo nhầm kênh đang hoạt động thành "Không tồn tại".
 - Lọc theo trạng thái, tìm kiếm, kiểm tra lại từng kênh, xóa từng kênh, kiểm tra lại các kênh lỗi.
 - Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục, kèm tổng view 5 video, note và link kênh.
 

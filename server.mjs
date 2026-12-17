@@ -175,6 +175,27 @@ function parseEmbedHtml(html, fallbackUsername) {
   return { profile, recentViews5 };
 }
 
+function interpretEmbedHtml(html, username) {
+  const parsed = parseEmbedHtml(html, username);
+  if (parsed?.profile) {
+    const profile = parsed.profile;
+    return {
+      status: profile.private ? 'private' : 'ok',
+      message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+      profile,
+      recentViews5: parsed.recentViews5,
+      source: 'tiktok'
+    };
+  }
+  if (parsed?.notFound) {
+    return { notFound: true, reason: 'TikTok báo không tìm thấy kênh' };
+  }
+  if (parsed?.error) {
+    return { blocked: true, reason: `TikTok trả lỗi ${parsed.errorCode || ''}`.trim() };
+  }
+  return null;
+}
+
 async function checkViaTikTokEmbed(username, attempt = 0) {
   const query = attempt === 0 ? '?lang=en' : `?lang=en&_r=${Date.now()}`;
   const url = `https://www.tiktok.com/embed/@${encodeURIComponent(username)}${query}`;
@@ -188,30 +209,69 @@ async function checkViaTikTokEmbed(username, attempt = 0) {
       },
       REQUEST_TIMEOUT_MS
     );
-    if (res.status === 404) return { notFound: true, reason: 'TikTok trả về 404' };
     if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
     const html = await res.text();
-    const parsed = parseEmbedHtml(html, username);
-    if (parsed?.profile) {
-      const profile = parsed.profile;
-      return {
-        status: profile.private ? 'private' : 'ok',
-        message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
-        profile,
-        recentViews5: parsed.recentViews5,
-        source: 'tiktok'
-      };
-    }
-    if (parsed?.notFound) {
-      return { notFound: true, reason: 'TikTok báo không tìm thấy kênh' };
-    }
-    if (res.status === 400 || parsed?.error) {
-      return { blocked: true, reason: `TikTok tạm thời không trả hồ sơ (${res.status})` };
+    const result = interpretEmbedHtml(html, username);
+    if (result) return result;
+    if (res.status === 404) return { notFound: true, reason: 'TikTok trả về 404' };
+    if (res.status === 400) {
+      return { blocked: true, reason: 'TikTok tạm thời không trả hồ sơ (400)' };
     }
     return { blocked: true, reason: `Không đọc được hồ sơ từ TikTok (${res.status})` };
   } catch (err) {
     return { blocked: true, reason: err?.name === 'AbortError' ? 'Hết thời gian chờ TikTok' : 'Không kết nối được TikTok' };
   }
+}
+
+let jinaQueue = Promise.resolve();
+let jinaLastAt = 0;
+
+function scheduleJina(task) {
+  const next = jinaQueue.then(async () => {
+    const wait = Math.max(0, 300 - (Date.now() - jinaLastAt));
+    if (wait > 0) await sleep(wait);
+    jinaLastAt = Date.now();
+    return task();
+  });
+  jinaQueue = next.catch(() => {});
+  return next;
+}
+
+async function checkViaJinaEmbed(username) {
+  const target = `https://r.jina.ai/https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`;
+  const run = async () => {
+    try {
+      const res = await fetchWithTimeout(
+        target,
+        {
+          headers: {
+            ...browserHeaders({ Accept: 'text/html,application/xhtml+xml,*/*' }),
+            'X-Return-Format': 'html'
+          },
+          redirect: 'follow'
+        },
+        20000
+      );
+      if (res.status === 429) return { blocked: true, reason: 'Nguồn dự phòng đang giới hạn tần suất (429)' };
+      if (!res.ok) return { blocked: true, reason: `Nguồn dự phòng trả về mã ${res.status}` };
+      const html = await res.text();
+      const result = interpretEmbedHtml(html, username);
+      if (result?.status) return { ...result, source: 'jina' };
+      if (result?.notFound) return { ...result, source: 'jina' };
+      return { blocked: true, reason: 'Nguồn dự phòng không đọc được hồ sơ' };
+    } catch (err) {
+      return {
+        blocked: true,
+        reason: err?.name === 'AbortError' ? 'Nguồn dự phòng hết thời gian chờ' : 'Không kết nối được nguồn dự phòng'
+      };
+    }
+  };
+  const first = await scheduleJina(run);
+  if (first?.blocked && /429/.test(first.reason || '')) {
+    await sleep(900);
+    return scheduleJina(run);
+  }
+  return first;
 }
 
 function parseProfileHtml(html, fallbackUsername) {
@@ -448,21 +508,24 @@ async function checkAccount(rawInput, { force = false } = {}) {
     }
     if (!result || result.blocked || result.notFound) {
       const primaryReason = result?.reason || 'TikTok tạm thời không trả dữ liệu, thử lại sau';
-      const profileResult = await checkViaTikTok(username);
-      if (profileResult && !profileResult.blocked && profileResult.status) {
-        result = profileResult;
+      const jina = await checkViaJinaEmbed(username);
+      if (jina && (jina.status || jina.notFound)) {
+        result = jina.status ? jina : { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'jina' };
       } else {
-        const oembed = await checkViaOEmbed(username);
-        if (oembed && oembed.status) {
-          result = oembed;
+        const profileResult = await checkViaTikTok(username);
+        if (profileResult && !profileResult.blocked && profileResult.status) {
+          result = profileResult;
         } else {
-          const tikwm = await checkViaTikwm(username);
-          if (tikwm && tikwm.status && !tikwm.blocked) {
-            result = tikwm;
-          } else if (profileResult?.status === 'not_found') {
-            result = profileResult;
+          const oembed = await checkViaOEmbed(username);
+          if (oembed && oembed.status === 'ok') {
+            result = oembed;
           } else {
-            result = { status: 'error', message: primaryReason, profile: null, source: 'tiktok' };
+            const tikwm = await checkViaTikwm(username);
+            if (tikwm && tikwm.status && !tikwm.blocked) {
+              result = tikwm;
+            } else {
+              result = { status: 'error', message: primaryReason, profile: null, source: 'tiktok' };
+            }
           }
         }
       }
@@ -703,48 +766,6 @@ const server = http.createServer(async (req, res) => {
       const body = rawBody ? JSON.parse(rawBody) : {};
       const saved = await writeSavedChannels(body.groups || body);
       return sendJson(res, 200, { ok: true, ...saved });
-    }
-
-    if (pathname === '/api/diag' && req.method === 'GET') {
-      const username = (url.searchParams.get('username') || '').replace(/^@+/, '').trim();
-      if (!username) return sendJson(res, 400, { error: 'Thiếu username' });
-      const out = [];
-      const baseTargets = [
-        ['embed', `https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`],
-        ['embed-v2', `https://www.tiktok.com/embed/v2/@${encodeURIComponent(username)}?lang=en`],
-        ['profile', `https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`],
-        ['oembed', `https://www.tiktok.com/oembed?url=${encodeURIComponent(`https://www.tiktok.com/@${username}`)}`]
-      ];
-      const jinaTarget = `https://r.jina.ai/https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`;
-      for (const [name, target, extraHeaders] of [
-        ...baseTargets.map(([n, t]) => [n, t, {}]),
-        ['jina-html', jinaTarget, { 'X-Return-Format': 'html' }]
-      ]) {
-        try {
-          const res = await fetchWithTimeout(target, { headers: { ...browserHeaders({ Referer: 'https://www.tiktok.com/' }), ...extraHeaders }, redirect: 'follow' }, 25000);
-          const text = await res.text();
-          out.push({
-            name,
-            status: res.status,
-            len: text.length,
-            frontity: text.includes('__FRONTITY_CONNECT_STATE__'),
-            userInfo: text.includes('userInfo'),
-            universal: text.includes('__UNIVERSAL_DATA_FOR_REHYDRATION__'),
-            server: res.headers.get('server') || '',
-            xcache: res.headers.get('x-cache') || '',
-            snip: res.ok && text.length > 2000 ? '' : text.slice(0, 240)
-          });
-        } catch (err) {
-          out.push({ name, error: err?.message || String(err) });
-        }
-      }
-      return sendJson(res, 200, {
-        username,
-        checkedAt: new Date().toISOString(),
-        embedCheck: await checkViaTikTokEmbed(username),
-        profileCheck: await checkViaTikTok(username),
-        targets: out
-      });
     }
 
     if (pathname === '/api/check' && req.method === 'GET') {

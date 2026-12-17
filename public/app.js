@@ -22,6 +22,7 @@ const SOURCE_LABEL = {
   tiktok: 'TikTok',
   tikwm: 'Nguồn phụ',
   oembed: 'oEmbed',
+  jina: 'TikTok (dự phòng)',
   server: 'Máy chủ',
   network: 'Kết nối'
 };
