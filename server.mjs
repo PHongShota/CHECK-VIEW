@@ -18,6 +18,10 @@ const MOBILE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 const CACHE_TTL_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 13000;
+const DEFAULT_TZ_OFFSET_MINUTES = Number.isFinite(Number(process.env.TZ_OFFSET_MINUTES))
+  ? Number(process.env.TZ_OFFSET_MINUTES)
+  : -420; // UTC+7 (Asia/Ho_Chi_Minh)
+const CROWN_VIEW_THRESHOLD = 1000;
 const resultCache = new Map();
 const inflight = new Map();
 let writeQueue = Promise.resolve();
@@ -39,6 +43,80 @@ function sleep(ms) {
 function compactNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function normalizeTzOffset(raw) {
+  if (raw === null || raw === undefined || raw === '') return DEFAULT_TZ_OFFSET_MINUTES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < -840 || n > 720) return DEFAULT_TZ_OFFSET_MINUTES;
+  return Math.trunc(n);
+}
+
+function getDateKeyForOffset(ms, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
+  const shifted = new Date(ms - tzOffsetMinutes * 60_000);
+  return shifted.toISOString().slice(0, 10);
+}
+
+function extractVideoCreateTimeSec(video) {
+  if (!video || typeof video !== 'object') return null;
+  const rawTs = video.createTime ?? video.create_time ?? video.createTimestamp;
+  if (rawTs !== undefined && rawTs !== null && rawTs !== '') {
+    const n = Number(rawTs);
+    if (Number.isFinite(n) && n > 1_000_000_000) {
+      return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+    }
+  }
+  const rawId = video.id ?? video.video_id ?? video.aweme_id;
+  if (rawId !== undefined && rawId !== null) {
+    const idStr = String(rawId).trim();
+    if (/^\d{15,22}$/.test(idStr)) {
+      try {
+        const tsSec = Number(BigInt(idStr) >> 32n);
+        if (tsSec >= 1_400_000_000 && tsSec <= 2_500_000_000) return tsSec;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function computeTodayVideoStats(videos, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
+  const todayDateKey = getDateKeyForOffset(Date.now(), tzOffsetMinutes);
+  if (!Array.isArray(videos)) {
+    return {
+      todayViews: null,
+      todayVideoCount: null,
+      todayMaxVideoViews: null,
+      todayCrownCount: 0,
+      hasCrown: false,
+      todayDateKey
+    };
+  }
+  let todayViews = 0;
+  let todayVideoCount = 0;
+  let todayMaxVideoViews = 0;
+  let todayCrownCount = 0;
+  for (const v of videos) {
+    if (!v || typeof v !== 'object') continue;
+    const tsSec = extractVideoCreateTimeSec(v);
+    if (!tsSec) continue;
+    const vDateKey = getDateKeyForOffset(tsSec * 1000, tzOffsetMinutes);
+    if (vDateKey !== todayDateKey) continue;
+    const views = compactNumber(v.playCount ?? v.play_count ?? v.stats?.playCount ?? 0);
+    todayViews += views;
+    todayVideoCount += 1;
+    if (views > todayMaxVideoViews) todayMaxVideoViews = views;
+    if (views > CROWN_VIEW_THRESHOLD) todayCrownCount += 1;
+  }
+  return {
+    todayViews,
+    todayVideoCount,
+    todayMaxVideoViews,
+    todayCrownCount,
+    hasCrown: todayCrownCount > 0,
+    todayDateKey
+  };
 }
 
 function extractUsername(raw) {
@@ -133,7 +211,7 @@ function normalizeProfile(user, stats, fallbackUsername) {
   };
 }
 
-function parseEmbedHtml(html, fallbackUsername) {
+function parseEmbedHtml(html, fallbackUsername, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const state = extractScriptJson(html, '__FRONTITY_CONNECT_STATE__');
   if (!state) return null;
   const data = state.state?.source?.data || state.source?.data || {};
@@ -168,22 +246,24 @@ function parseEmbedHtml(html, fallbackUsername) {
   );
   if (!profile) return { error: true, errorCode: Number(ui.code) || 0 };
   const videos = Array.isArray(entry.videoList) ? entry.videoList : null;
-  const latestFive = videos ? videos.slice(0, 5) : [];
-  const recentViews5 = videos
-    ? latestFive.reduce((sum, v) => sum + (Number(v.playCount ?? v.play_count ?? 0) || 0), 0)
-    : null;
-  return { profile, recentViews5 };
+  const todayStats = computeTodayVideoStats(videos, tzOffsetMinutes);
+  return { profile, ...todayStats };
 }
 
-function interpretEmbedHtml(html, username) {
-  const parsed = parseEmbedHtml(html, username);
+function interpretEmbedHtml(html, username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
+  const parsed = parseEmbedHtml(html, username, tzOffsetMinutes);
   if (parsed?.profile) {
     const profile = parsed.profile;
     return {
       status: profile.private ? 'private' : 'ok',
       message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
       profile,
-      recentViews5: parsed.recentViews5,
+      todayViews: parsed.todayViews,
+      todayVideoCount: parsed.todayVideoCount,
+      todayMaxVideoViews: parsed.todayMaxVideoViews,
+      todayCrownCount: parsed.todayCrownCount,
+      hasCrown: parsed.hasCrown,
+      todayDateKey: parsed.todayDateKey,
       source: 'tiktok'
     };
   }
@@ -196,7 +276,7 @@ function interpretEmbedHtml(html, username) {
   return null;
 }
 
-async function checkViaTikTokEmbed(username, attempt = 0) {
+async function checkViaTikTokEmbed(username, attempt = 0, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const query = attempt === 0 ? '?lang=en' : `?lang=en&_r=${Date.now()}`;
   const url = `https://www.tiktok.com/embed/@${encodeURIComponent(username)}${query}`;
   const ua = attempt >= 2 ? MOBILE_UA : UA;
@@ -211,7 +291,7 @@ async function checkViaTikTokEmbed(username, attempt = 0) {
     );
     if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
     const html = await res.text();
-    const result = interpretEmbedHtml(html, username);
+    const result = interpretEmbedHtml(html, username, tzOffsetMinutes);
     if (result) return result;
     if (res.status === 404) return { notFound: true, reason: 'TikTok trả về 404' };
     if (res.status === 400) {
@@ -237,7 +317,7 @@ function scheduleJina(task) {
   return next;
 }
 
-async function checkViaJinaEmbed(username) {
+async function checkViaJinaEmbed(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const target = `https://r.jina.ai/https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`;
   const run = async () => {
     try {
@@ -255,7 +335,7 @@ async function checkViaJinaEmbed(username) {
       if (res.status === 429) return { blocked: true, reason: 'Nguồn dự phòng đang giới hạn tần suất (429)' };
       if (!res.ok) return { blocked: true, reason: `Nguồn dự phòng trả về mã ${res.status}` };
       const html = await res.text();
-      const result = interpretEmbedHtml(html, username);
+      const result = interpretEmbedHtml(html, username, tzOffsetMinutes);
       if (result?.status) return { ...result, source: 'jina' };
       if (result?.notFound) return { ...result, source: 'jina' };
       return { blocked: true, reason: 'Nguồn dự phòng không đọc được hồ sơ' };
@@ -369,7 +449,7 @@ async function checkViaTikTok(username) {
   }
 }
 
-async function checkViaTikwm(username) {
+async function checkViaTikwm(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const url = `https://tikwm.com/api/user/info?unique_id=${encodeURIComponent(username)}`;
   try {
     const res = await fetchWithTimeout(url, { headers: browserHeaders({ Accept: 'application/json' }) }, 12000);
@@ -382,15 +462,12 @@ async function checkViaTikwm(username) {
       const profile = normalizeProfile(user, stats, username);
       if (profile) {
         const vids = Array.isArray(json.data.videos) ? json.data.videos : null;
-        const latestFive = vids ? vids.slice(0, 5) : [];
-        const recentViews5 = vids
-          ? latestFive.reduce((sum, v) => sum + (Number(v.play_count ?? v.playCount ?? 0) || 0), 0)
-          : null;
+        const todayStats = computeTodayVideoStats(vids, tzOffsetMinutes);
         return {
           status: profile.private ? 'private' : 'ok',
           message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
           profile,
-          recentViews5,
+          ...todayStats,
           source: 'tikwm'
         };
       }
@@ -442,9 +519,10 @@ async function checkViaOEmbed(username) {
   }
 }
 
-async function checkAccount(rawInput, { force = false } = {}) {
+async function checkAccount(rawInput, { force = false, tzOffset } = {}) {
   const raw = String(rawInput ?? '').trim();
   const checkedAt = new Date().toISOString();
+  const tzOffsetMinutes = normalizeTzOffset(tzOffset);
   if (!raw) {
     return { input: raw, username: '', status: 'invalid', message: 'Đầu vào trống', profile: null, checkedAt };
   }
@@ -475,21 +553,23 @@ async function checkAccount(rawInput, { force = false } = {}) {
     };
   }
   const username = extracted;
+  const todayDateKey = getDateKeyForOffset(Date.now(), tzOffsetMinutes);
+  const cacheKey = `${username}|${tzOffsetMinutes}|${todayDateKey}`;
 
-  const cached = resultCache.get(username);
+  const cached = resultCache.get(cacheKey);
   if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) {
     return { ...cached.data, input: raw, cached: true };
   }
-  if (!force && inflight.has(username)) {
-    const data = await inflight.get(username);
+  if (!force && inflight.has(cacheKey)) {
+    const data = await inflight.get(cacheKey);
     return { ...data, input: raw, cached: true };
   }
 
   const task = (async () => {
-    let result = await checkViaTikTokEmbed(username);
+    let result = await checkViaTikTokEmbed(username, 0, tzOffsetMinutes);
     if (result?.notFound) {
       await sleep(350);
-      const retry = await checkViaTikTokEmbed(username, 1);
+      const retry = await checkViaTikTokEmbed(username, 1, tzOffsetMinutes);
       if (retry && retry.status && !retry.blocked && !retry.notFound) {
         result = retry;
       }
@@ -497,7 +577,7 @@ async function checkAccount(rawInput, { force = false } = {}) {
     if (result?.blocked) {
       for (let attempt = 1; attempt <= 2 && result?.blocked; attempt++) {
         await sleep(attempt * 450);
-        const retry = await checkViaTikTokEmbed(username, attempt);
+        const retry = await checkViaTikTokEmbed(username, attempt, tzOffsetMinutes);
         if (retry && retry.status && !retry.blocked && !retry.notFound) {
           result = retry;
         } else if (retry?.notFound) {
@@ -508,7 +588,7 @@ async function checkAccount(rawInput, { force = false } = {}) {
     }
     if (!result || result.blocked || result.notFound) {
       const primaryReason = result?.reason || 'TikTok tạm thời không trả dữ liệu, thử lại sau';
-      const jina = await checkViaJinaEmbed(username);
+      const jina = await checkViaJinaEmbed(username, tzOffsetMinutes);
       if (jina && (jina.status || jina.notFound)) {
         result = jina.status ? jina : { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'jina' };
       } else {
@@ -520,7 +600,7 @@ async function checkAccount(rawInput, { force = false } = {}) {
           if (oembed && oembed.status === 'ok') {
             result = oembed;
           } else {
-            const tikwm = await checkViaTikwm(username);
+            const tikwm = await checkViaTikwm(username, tzOffsetMinutes);
             if (tikwm && tikwm.status && !tikwm.blocked) {
               result = tikwm;
             } else {
@@ -530,18 +610,32 @@ async function checkAccount(rawInput, { force = false } = {}) {
         }
       }
     }
+    const todayViews = result.todayViews === undefined || result.todayViews === null ? null : compactNumber(result.todayViews);
+    const todayVideoCount =
+      result.todayVideoCount === undefined || result.todayVideoCount === null ? null : compactNumber(result.todayVideoCount);
+    const todayMaxVideoViews =
+      result.todayMaxVideoViews === undefined || result.todayMaxVideoViews === null
+        ? null
+        : compactNumber(result.todayMaxVideoViews);
+    const todayCrownCount = compactNumber(result.todayCrownCount);
+    const hasCrown = Boolean(result.hasCrown || todayCrownCount > 0 || (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD));
     const data = {
       input: raw,
       username: result.profile?.username || username,
       status: result.status || 'error',
       message: result.message || '',
       profile: result.profile || null,
-      recentViews5: result.recentViews5 === undefined || result.recentViews5 === null ? null : compactNumber(result.recentViews5),
+      todayViews,
+      todayVideoCount,
+      todayMaxVideoViews,
+      todayCrownCount,
+      hasCrown,
+      todayDateKey: result.todayDateKey || todayDateKey,
       source: result.source || 'tiktok',
       limited: Boolean(result.limited),
       checkedAt: new Date().toISOString()
     };
-    resultCache.set(username, { at: Date.now(), data });
+    resultCache.set(cacheKey, { at: Date.now(), data });
     if (resultCache.size > 4000) {
       const oldestKey = resultCache.keys().next().value;
       resultCache.delete(oldestKey);
@@ -549,11 +643,11 @@ async function checkAccount(rawInput, { force = false } = {}) {
     return data;
   })();
 
-  inflight.set(username, task);
+  inflight.set(cacheKey, task);
   try {
     return await task;
   } finally {
-    inflight.delete(username);
+    inflight.delete(cacheKey);
   }
 }
 
@@ -565,13 +659,19 @@ function sanitizeNullableNumber(value) {
 
 function sanitizeHistorySnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
+  const todayMaxVideoViews = sanitizeNullableNumber(snap.todayMaxVideoViews);
+  const todayCrownCount = sanitizeNullableNumber(snap.todayCrownCount);
   return {
     checkedAt: String(snap.checkedAt || '').slice(0, 40),
     followers: sanitizeNullableNumber(snap.followers),
     likes: sanitizeNullableNumber(snap.likes),
-    videos: sanitizeNullableNumber(snap.videos),
     following: sanitizeNullableNumber(snap.following),
-    recentViews5: sanitizeNullableNumber(snap.recentViews5)
+    todayViews: sanitizeNullableNumber(snap.todayViews),
+    todayVideoCount: sanitizeNullableNumber(snap.todayVideoCount),
+    todayMaxVideoViews,
+    todayCrownCount: todayCrownCount ?? 0,
+    hasCrown: Boolean(snap.hasCrown || (todayCrownCount && todayCrownCount > 0) || (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD)),
+    todayDateKey: String(snap.todayDateKey || '').slice(0, 16)
   };
 }
 
@@ -606,13 +706,22 @@ function sanitizeSavedRow(item) {
   if (status === 'checking') status = 'pending';
   const rawResult = item.result && typeof item.result === 'object' ? item.result : null;
   const sanitizedProfile = rawResult ? sanitizeSavedProfile(rawResult.profile) : null;
-  const sanitizedViews5 = rawResult ? sanitizeNullableNumber(rawResult.recentViews5) : null;
+  const sanitizedTodayViews = rawResult ? sanitizeNullableNumber(rawResult.todayViews) : null;
+  const sanitizedTodayVideoCount = rawResult ? sanitizeNullableNumber(rawResult.todayVideoCount) : null;
+  const sanitizedTodayMaxVideoViews = rawResult ? sanitizeNullableNumber(rawResult.todayMaxVideoViews) : null;
+  const sanitizedTodayCrownCount = rawResult ? sanitizeNullableNumber(rawResult.todayCrownCount) ?? 0 : 0;
+  const sanitizedHasCrown = Boolean(
+    rawResult &&
+      (rawResult.hasCrown ||
+        sanitizedTodayCrownCount > 0 ||
+        (sanitizedTodayMaxVideoViews !== null && sanitizedTodayMaxVideoViews > CROWN_VIEW_THRESHOLD))
+  );
   const resultStatus =
     rawResult && VALID_STATUSES.has(rawResult.status) && rawResult.status !== 'checking'
       ? rawResult.status
       : status;
   const hasUsefulResult = Boolean(
-    rawResult && (sanitizedProfile || sanitizedViews5 !== null || (resultStatus && resultStatus !== 'pending'))
+    rawResult && (sanitizedProfile || sanitizedTodayViews !== null || (resultStatus && resultStatus !== 'pending'))
   );
   const result = hasUsefulResult
     ? {
@@ -621,7 +730,12 @@ function sanitizeSavedRow(item) {
         status: resultStatus === 'pending' && sanitizedProfile ? (sanitizedProfile.private ? 'private' : 'ok') : resultStatus,
         message: String(rawResult.message || '').slice(0, 400),
         profile: sanitizedProfile,
-        recentViews5: sanitizedViews5,
+        todayViews: sanitizedTodayViews,
+        todayVideoCount: sanitizedTodayVideoCount,
+        todayMaxVideoViews: sanitizedTodayMaxVideoViews,
+        todayCrownCount: sanitizedTodayCrownCount,
+        hasCrown: sanitizedHasCrown,
+        todayDateKey: String(rawResult.todayDateKey || '').slice(0, 16),
         source: String(rawResult.source || '').slice(0, 30),
         limited: Boolean(rawResult.limited),
         checkedAt: String(rawResult.checkedAt || '').slice(0, 40),
@@ -795,8 +909,9 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/check' && req.method === 'GET') {
       const username = url.searchParams.get('username') || '';
       const force = url.searchParams.get('force') === '1';
+      const tzOffset = url.searchParams.get('tzOffset');
       if (!username.trim()) return sendJson(res, 400, { error: 'Thiếu tham số username' });
-      const result = await checkAccount(username, { force });
+      const result = await checkAccount(username, { force, tzOffset });
       return sendJson(res, 200, result);
     }
 
@@ -805,7 +920,7 @@ const server = http.createServer(async (req, res) => {
       const body = rawBody ? JSON.parse(rawBody) : {};
       const username = body.username || body.account || '';
       if (!String(username).trim()) return sendJson(res, 400, { error: 'Thiếu username' });
-      const result = await checkAccount(username, { force: Boolean(body.force) });
+      const result = await checkAccount(username, { force: Boolean(body.force), tzOffset: body.tzOffset });
       return sendJson(res, 200, result);
     }
 
@@ -820,7 +935,7 @@ const server = http.createServer(async (req, res) => {
       const worker = async () => {
         while (cursor < accounts.length) {
           const index = cursor++;
-          results[index] = await checkAccount(accounts[index], { force: Boolean(body.force) });
+          results[index] = await checkAccount(accounts[index], { force: Boolean(body.force), tzOffset: body.tzOffset });
         }
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, worker));

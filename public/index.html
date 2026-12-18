@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#15803d">
   <title>TikTok Channel Checker — Kiểm tra kênh TikTok hàng loạt</title>
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body>
   <div class="bg-decor bg-decor-1"></div>
@@ -138,18 +138,11 @@
           <span id="deltaSumLikes" class="metric-delta hidden"></span>
         </div>
       </div>
-      <div class="metric-summary-card">
-        <span class="ms-label">Tổng Video</span>
-        <div class="ms-row">
-          <strong id="sumVideos">—</strong>
-          <span id="deltaSumVideos" class="metric-delta hidden"></span>
-        </div>
-      </div>
       <div class="metric-summary-card accent">
-        <span class="ms-label">Tổng View 5 video gần nhất</span>
+        <span class="ms-label">Tổng View video trong ngày</span>
         <div class="ms-row">
-          <strong id="sumViews5">—</strong>
-          <span id="deltaSumViews5" class="metric-delta hidden"></span>
+          <strong id="sumTodayViews">—</strong>
+          <span id="deltaSumTodayViews" class="metric-delta hidden"></span>
         </div>
       </div>
     </section>
@@ -209,6 +202,7 @@
           <button class="filter-tab" data-filter="ok" type="button">Hoạt động <span class="tab-count" id="countOk">0</span></button>
           <button class="filter-tab" data-filter="private" type="button">Riêng tư <span class="tab-count" id="countPrivate">0</span></button>
           <button class="filter-tab" data-filter="issue" type="button">Lỗi / không tồn tại <span class="tab-count" id="countIssue">0</span></button>
+          <button class="filter-tab filter-tab-crown" data-filter="crown" type="button" title="Các kênh có ít nhất 1 video đăng hôm nay vượt 1.000 view">👑 &gt;1K hôm nay <span class="tab-count" id="countCrown">0</span></button>
         </div>
         <div class="search-wrap">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
@@ -216,8 +210,12 @@
         </div>
       </div>
 
-      <div class="table-wrap">
-        <table class="results-table">
+      <div id="tableScrollTop" class="table-scroll-top hidden" aria-hidden="true">
+        <div id="tableScrollTopInner" class="table-scroll-top-inner"></div>
+      </div>
+
+      <div id="tableWrap" class="table-wrap">
+        <table id="resultsTable" class="results-table">
           <thead>
             <tr>
               <th class="col-index">#</th>
@@ -225,9 +223,8 @@
               <th>Trạng thái</th>
               <th class="num" title="Số nhỏ bên dưới là +/- so với lần kiểm tra trước">Followers</th>
               <th class="num" title="Số nhỏ bên dưới là +/- so với lần kiểm tra trước">Likes</th>
-              <th class="num" title="Số nhỏ bên dưới là +/- so với lần kiểm tra trước">Video</th>
               <th class="num" title="Số nhỏ bên dưới là +/- so với lần kiểm tra trước">Following</th>
-              <th class="num" title="Số nhỏ bên dưới là +/- so với lần kiểm tra trước">Tổng view 5 video gần nhất</th>
+              <th class="num" title="Tổng lượt xem các video đăng trong ngày hôm nay. Gắn vương miện nếu có ít nhất 1 video hôm nay vượt 1.000 view">Tổng view video trong ngày</th>
               <th>Note ghi chú</th>
               <th>Link kênh cần note</th>
               <th class="col-action">Thao tác</th>
@@ -266,6 +263,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v=4"></script>
 </body>
 </html>

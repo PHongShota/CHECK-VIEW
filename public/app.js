@@ -27,7 +27,26 @@ const SOURCE_LABEL = {
   network: 'Kết nối'
 };
 
-const METRIC_KEYS = ['followers', 'likes', 'videos', 'following', 'recentViews5'];
+const CROWN_VIEW_THRESHOLD = 1000;
+const METRIC_KEYS = ['followers', 'likes', 'following', 'todayViews'];
+
+function crownSvg(size = 14) {
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true"><path d="M3 18h18v2H3v-2zm0-2L1.5 7l5.5 4 5-7 5 7 5.5-4L21 16H3z"/></svg>`;
+}
+
+function getLocalTodayDateKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatShortDateKey(dateKey) {
+  if (!dateKey || typeof dateKey !== 'string') return '';
+  const m = dateKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? `${m[3]}/${m[2]}` : dateKey;
+}
 
 const state = {
   groups: { BKT: [], Mexico: [] },
@@ -148,13 +167,23 @@ function numOrNull(value) {
 
 function normalizeSnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
+  const todayMaxVideoViews = numOrNull(snap.todayMaxVideoViews);
+  const todayCrownCount = numOrNull(snap.todayCrownCount);
   const normalized = {
     checkedAt: String(snap.checkedAt || ''),
     followers: numOrNull(snap.followers),
     likes: numOrNull(snap.likes),
-    videos: numOrNull(snap.videos),
     following: numOrNull(snap.following),
-    recentViews5: numOrNull(snap.recentViews5)
+    todayViews: numOrNull(snap.todayViews),
+    todayVideoCount: numOrNull(snap.todayVideoCount),
+    todayMaxVideoViews,
+    todayCrownCount: todayCrownCount ?? 0,
+    hasCrown: Boolean(
+      snap.hasCrown ||
+        (todayCrownCount && todayCrownCount > 0) ||
+        (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD)
+    ),
+    todayDateKey: String(snap.todayDateKey || '')
   };
   const hasAny = METRIC_KEYS.some((k) => normalized[k] !== null);
   return hasAny ? normalized : null;
@@ -163,14 +192,18 @@ function normalizeSnapshot(snap) {
 function snapshotFromResult(result) {
   if (!result || typeof result !== 'object') return null;
   const p = result.profile;
-  if (!p && numOrNull(result.recentViews5) === null) return null;
+  if (!p && numOrNull(result.todayViews) === null) return null;
   return normalizeSnapshot({
     checkedAt: String(result.lastSuccessAt || result.checkedAt || ''),
     followers: p ? p.followers : null,
     likes: p ? p.likes : null,
-    videos: p ? p.videos : null,
     following: p ? p.following : null,
-    recentViews5: result.recentViews5
+    todayViews: result.todayViews,
+    todayVideoCount: result.todayVideoCount,
+    todayMaxVideoViews: result.todayMaxVideoViews,
+    todayCrownCount: result.todayCrownCount,
+    hasCrown: result.hasCrown,
+    todayDateKey: result.todayDateKey
   });
 }
 
@@ -180,7 +213,7 @@ function dedupeAndSortHistory(list) {
   for (const item of list) {
     const snap = normalizeSnapshot(item);
     if (!snap) continue;
-    const sig = `${snap.checkedAt}|${snap.followers}|${snap.likes}|${snap.videos}|${snap.following}|${snap.recentViews5}`;
+    const sig = `${snap.checkedAt}|${snap.followers}|${snap.likes}|${snap.following}|${snap.todayViews}|${snap.todayVideoCount}|${snap.hasCrown ? 1 : 0}`;
     if (seen.has(sig)) continue;
     seen.add(sig);
     clean.push(snap);
@@ -217,7 +250,16 @@ function normalizeStatus(raw) {
 function normalizeSavedResult(result, row) {
   if (!result || typeof result !== 'object') return null;
   const hasProfile = Boolean(result.profile && typeof result.profile === 'object');
-  const hasViews = numOrNull(result.recentViews5) !== null;
+  const todayViews = numOrNull(result.todayViews);
+  const todayVideoCount = numOrNull(result.todayVideoCount);
+  const todayMaxVideoViews = numOrNull(result.todayMaxVideoViews);
+  const todayCrownCount = numOrNull(result.todayCrownCount) ?? 0;
+  const hasCrown = Boolean(
+    result.hasCrown ||
+      todayCrownCount > 0 ||
+      (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD)
+  );
+  const hasViews = todayViews !== null;
   let status = normalizeStatus(result.status || row?.status);
   if (status === 'pending' && !hasProfile && !hasViews) return null;
   if (status === 'pending' && hasProfile) {
@@ -231,7 +273,12 @@ function normalizeSavedResult(result, row) {
     status,
     message: result.message || '',
     profile: hasProfile ? result.profile : null,
-    recentViews5: numOrNull(result.recentViews5),
+    todayViews,
+    todayVideoCount,
+    todayMaxVideoViews,
+    todayCrownCount,
+    hasCrown,
+    todayDateKey: String(result.todayDateKey || ''),
     source: result.source || '',
     limited: Boolean(result.limited),
     checkedAt,
@@ -456,10 +503,16 @@ function mergeSingleRow(primaryRow, secondaryRow) {
   if (!mergedResult && older.result) {
     mergedResult = older.result;
   } else if (mergedResult && older.result && !mergedResult.profile && older.result.profile) {
+    const keepOlderToday = numOrNull(mergedResult.todayViews) === null;
     mergedResult = {
       ...mergedResult,
       profile: older.result.profile,
-      recentViews5: mergedResult.recentViews5 ?? older.result.recentViews5 ?? null
+      todayViews: keepOlderToday ? (older.result.todayViews ?? null) : mergedResult.todayViews,
+      todayVideoCount: keepOlderToday ? (older.result.todayVideoCount ?? null) : mergedResult.todayVideoCount,
+      todayMaxVideoViews: keepOlderToday ? (older.result.todayMaxVideoViews ?? null) : mergedResult.todayMaxVideoViews,
+      todayCrownCount: keepOlderToday ? (older.result.todayCrownCount ?? 0) : mergedResult.todayCrownCount,
+      hasCrown: keepOlderToday ? Boolean(older.result.hasCrown) : Boolean(mergedResult.hasCrown),
+      todayDateKey: keepOlderToday ? (older.result.todayDateKey || '') : (mergedResult.todayDateKey || '')
     };
   }
 
@@ -709,9 +762,57 @@ function quickAddChannels() {
   runRows(state.activeGroup, addedRows);
 }
 
+function getRowCrownInfo(row) {
+  const r = row?.result;
+  if (r && numOrNull(r.todayViews) !== null) {
+    const todayMaxVideoViews = numOrNull(r.todayMaxVideoViews);
+    const todayCrownCount = numOrNull(r.todayCrownCount) ?? 0;
+    const hasCrown = Boolean(
+      r.hasCrown ||
+        todayCrownCount > 0 ||
+        (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD)
+    );
+    return {
+      hasCrown,
+      todayVideoCount: numOrNull(r.todayVideoCount),
+      todayMaxVideoViews,
+      todayCrownCount: todayCrownCount || (hasCrown ? 1 : 0),
+      todayDateKey: String(r.todayDateKey || '')
+    };
+  }
+  const history = Array.isArray(row?.history) ? row.history : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (numOrNull(history[i].todayViews) !== null) {
+      const h = history[i];
+      const todayMaxVideoViews = numOrNull(h.todayMaxVideoViews);
+      const todayCrownCount = numOrNull(h.todayCrownCount) ?? 0;
+      const hasCrown = Boolean(
+        h.hasCrown ||
+          todayCrownCount > 0 ||
+          (todayMaxVideoViews !== null && todayMaxVideoViews > CROWN_VIEW_THRESHOLD)
+      );
+      return {
+        hasCrown,
+        todayVideoCount: numOrNull(h.todayVideoCount),
+        todayMaxVideoViews,
+        todayCrownCount: todayCrownCount || (hasCrown ? 1 : 0),
+        todayDateKey: String(h.todayDateKey || '')
+      };
+    }
+  }
+  return {
+    hasCrown: false,
+    todayVideoCount: null,
+    todayMaxVideoViews: null,
+    todayCrownCount: 0,
+    todayDateKey: ''
+  };
+}
+
 function computeCounts(rows = getActiveRows()) {
-  const counts = { total: rows.length, ok: 0, private: 0, issue: 0, pending: 0, completed: 0 };
+  const counts = { total: rows.length, ok: 0, private: 0, issue: 0, pending: 0, completed: 0, crown: 0 };
   for (const row of rows) {
+    if (getRowCrownInfo(row).hasCrown) counts.crown += 1;
     if (row.checking) {
       counts.pending += 1;
       if (row.status !== 'pending') counts.completed += 1;
@@ -729,7 +830,7 @@ function computeCounts(rows = getActiveRows()) {
 
 function getMetricValue(row, key) {
   let value = null;
-  if (key === 'recentViews5') value = numOrNull(row.result?.recentViews5);
+  if (key === 'todayViews') value = numOrNull(row.result?.todayViews);
   else if (row.result?.profile) value = numOrNull(row.result.profile[key]);
   if (value !== null) return value;
   const history = Array.isArray(row.history) ? row.history : [];
@@ -791,8 +892,7 @@ function renderMetricSummary() {
   const defs = [
     { key: 'followers', valId: 'sumFollowers', deltaId: 'deltaSumFollowers' },
     { key: 'likes', valId: 'sumLikes', deltaId: 'deltaSumLikes' },
-    { key: 'videos', valId: 'sumVideos', deltaId: 'deltaSumVideos' },
-    { key: 'recentViews5', valId: 'sumViews5', deltaId: 'deltaSumViews5' }
+    { key: 'todayViews', valId: 'sumTodayViews', deltaId: 'deltaSumTodayViews' }
   ];
 
   for (const def of defs) {
@@ -858,6 +958,7 @@ function renderStats() {
   $('countOk').textContent = c.ok;
   $('countPrivate').textContent = c.private;
   $('countIssue').textContent = c.issue;
+  if ($('countCrown')) $('countCrown').textContent = c.crown;
   const hasAnyRows = c.total > 0;
   const hasCompleted = c.completed > 0;
   $('btnExportCsv').disabled = !hasCompleted;
@@ -898,6 +999,7 @@ function rowMatchesFilter(row) {
   if (f === 'ok' && s !== 'ok') return false;
   if (f === 'private' && s !== 'private') return false;
   if (f === 'issue' && !['not_found', 'banned', 'invalid', 'error'].includes(s)) return false;
+  if (f === 'crown' && !getRowCrownInfo(row).hasCrown) return false;
   const q = state.search.trim().toLowerCase();
   if (!q) return true;
   const profile = row.result?.profile;
@@ -944,8 +1046,18 @@ function statusBadgeHtml(row) {
   `;
 }
 
+function buildCrownTooltip(crown) {
+  if (!crown?.hasCrown) return '';
+  const parts = [`Có ${crown.todayCrownCount || 1} video đăng trong ngày vượt 1.000 view`];
+  if (crown.todayMaxVideoViews !== null) {
+    parts.push(`cao nhất: ${formatNumber(crown.todayMaxVideoViews)} view`);
+  }
+  return parts.join(' • ');
+}
+
 function channelCellHtml(row) {
   const profile = row.result?.profile;
+  const crown = getRowCrownInfo(row);
   const username = profile?.username || row.username || clientExtractKey(row.raw) || '';
   const displayUser = username || row.raw || '(trống)';
   const nickname = profile?.nickname || '';
@@ -954,15 +1066,22 @@ function channelCellHtml(row) {
     ? `<img src="${escapeHtml(profile.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
     : '';
   const verified = profile?.verified ? '<span class="verified-badge" title="Đã xác minh">✔</span>' : '';
+  const crownTitle = buildCrownTooltip(crown);
+  const crownBadge = crown.hasCrown
+    ? `<span class="crown-badge" title="${escapeHtml(crownTitle)}">${crownSvg(12)}</span>`
+    : '';
   const handle = username
     ? `<a class="channel-handle" href="https://www.tiktok.com/@${encodeURIComponent(username)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(username)}</a>`
     : `<span class="channel-handle">${escapeHtml(row.raw)}</span>`;
   const nameLine = nickname && nickname.toLowerCase() !== username.toLowerCase()
-    ? `<div class="channel-name">${escapeHtml(nickname)}${verified}</div>`
-    : `<div class="channel-name">@${escapeHtml(displayUser.replace(/^@/, ''))}${verified}</div>`;
+    ? `<div class="channel-name">${crownBadge}<span>${escapeHtml(nickname)}</span>${verified}</div>`
+    : `<div class="channel-name">${crownBadge}<span>@${escapeHtml(displayUser.replace(/^@/, ''))}</span>${verified}</div>`;
+  const avatarClasses = ['avatar'];
+  if (profile?.verified) avatarClasses.push('verified');
+  if (crown.hasCrown) avatarClasses.push('crowned');
   return `
     <div class="channel-cell">
-      <div class="avatar${profile?.verified ? ' verified' : ''}">
+      <div class="${avatarClasses.join(' ')}"${crownTitle ? ` title="${escapeHtml(crownTitle)}"` : ''}>
         ${avatar}
         <span>${escapeHtml(initial)}</span>
       </div>
@@ -979,7 +1098,17 @@ function metricCellHtml(row, key, label) {
   if (info.value === null) {
     return '<td class="num metric-cell"><span class="num-val dim">—</span></td>';
   }
+  const isTodayViews = key === 'todayViews';
+  const crown = isTodayViews ? getRowCrownInfo(row) : null;
   let title = `${label}: ${formatNumber(info.value)}`;
+  if (isTodayViews && crown) {
+    if (crown.todayVideoCount !== null) {
+      title += ` (${crown.todayVideoCount} video)`;
+    }
+    if (crown.hasCrown) {
+      title += ` • ${buildCrownTooltip(crown)}`;
+    }
+  }
   let deltaTitle = '';
   if (info.delta !== null) {
     const sign = info.delta > 0 ? '+' : info.delta < 0 ? '-' : '±';
@@ -990,10 +1119,38 @@ function metricCellHtml(row, key, label) {
     title += ' • Mốc đầu tiên (bấm kiểm tra lại để xem +/-)';
   }
   const deltaHtml = renderDeltaBadgeHtml(info.delta, info.hasBaseline, deltaTitle);
+
+  let valueHtml = `<span class="num-val">${formatNumber(info.value)}</span>`;
+  let subHtml = '';
+  if (isTodayViews) {
+    const valCls = crown?.hasCrown ? 'num-val views-val crowned' : 'num-val views-val';
+    const crownIconHtml = crown?.hasCrown
+      ? `<span class="crown-icon" title="${escapeHtml(buildCrownTooltip(crown))}">${crownSvg(15)}</span>`
+      : '';
+    valueHtml = `<span class="views-row-inline">${crownIconHtml}<span class="${valCls}">${formatNumber(info.value)}</span></span>`;
+    if (crown && crown.todayVideoCount !== null) {
+      const localToday = getLocalTodayDateKey();
+      const dateNote =
+        crown.todayDateKey && crown.todayDateKey !== localToday
+          ? ` (${formatShortDateKey(crown.todayDateKey)})`
+          : ' hôm nay';
+      if (crown.hasCrown) {
+        const ratio =
+          crown.todayVideoCount > 1
+            ? `${crown.todayCrownCount}/${crown.todayVideoCount} video >1K${dateNote}`
+            : `1 video >1K${dateNote}`;
+        subHtml = `<span class="views-sub crowned">${escapeHtml(ratio)}</span>`;
+      } else {
+        subHtml = `<span class="views-sub">${crown.todayVideoCount} video${escapeHtml(dateNote)}</span>`;
+      }
+    }
+  }
+
   return `
     <td class="num metric-cell" title="${escapeHtml(title)}">
       <div class="metric-stack">
-        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${formatNumber(info.value)}</span>
+        ${valueHtml}
+        ${subHtml}
         ${deltaHtml}
       </div>
     </td>
@@ -1047,6 +1204,23 @@ function actionCellHtml(row) {
   `;
 }
 
+function syncTableScrollWidth() {
+  const topBar = $('tableScrollTop');
+  const topInner = $('tableScrollTopInner');
+  const wrap = $('tableWrap');
+  const table = $('resultsTable');
+  if (!topBar || !topInner || !wrap || !table) return;
+  const hasVisibleRows = $('resultsBody') && $('resultsBody').children.length > 0;
+  const overflows = hasVisibleRows && wrap.scrollWidth > wrap.clientWidth + 2;
+  topBar.classList.toggle('hidden', !overflows);
+  if (overflows) {
+    topInner.style.width = `${table.scrollWidth}px`;
+    if (Math.abs(topBar.scrollLeft - wrap.scrollLeft) > 1) {
+      topBar.scrollLeft = wrap.scrollLeft;
+    }
+  }
+}
+
 function renderTable() {
   const tbody = $('resultsBody');
   const empty = $('emptyState');
@@ -1061,21 +1235,22 @@ function renderTable() {
       empty.querySelector('h3').textContent = `Mục ${state.activeGroup} chưa có kênh nào`;
       empty.querySelector('p').innerHTML = 'Dán danh sách kênh TikTok ở ô phía trên 1 lần duy nhất rồi bấm <strong>Lưu &amp; Kiểm tra tất cả</strong>. Các lần sau vào không cần nhập lại.';
     }
+    syncTableScrollWidth();
     return;
   }
   empty.classList.add('hidden');
   tbody.innerHTML = visible
     .map((row, i) => {
+      const crown = getRowCrownInfo(row);
       return `
-        <tr data-row-id="${row.id}">
+        <tr data-row-id="${row.id}"${crown.hasCrown ? ' class="row-crown"' : ''}>
           <td class="col-index">${i + 1}</td>
           <td>${channelCellHtml(row)}</td>
           <td>${statusBadgeHtml(row)}</td>
           ${metricCellHtml(row, 'followers', 'Followers')}
           ${metricCellHtml(row, 'likes', 'Likes')}
-          ${metricCellHtml(row, 'videos', 'Video')}
           ${metricCellHtml(row, 'following', 'Following')}
-          ${metricCellHtml(row, 'recentViews5', 'Tổng view 5 video gần nhất')}
+          ${metricCellHtml(row, 'todayViews', 'Tổng view video trong ngày')}
           ${noteInputCellHtml(row)}
           ${linksInputCellHtml(row)}
           ${actionCellHtml(row)}
@@ -1083,6 +1258,7 @@ function renderTable() {
       `;
     })
     .join('');
+  requestAnimationFrame(syncTableScrollWidth);
 }
 
 function renderAll() {
@@ -1123,10 +1299,14 @@ function openHistoryModal(rowId) {
           }
         }
         const badge = delta !== null ? renderDeltaBadgeHtml(delta, true) : '';
+        const crownMark =
+          key === 'todayViews' && curr.hasCrown
+            ? `<span class="crown-icon" title="Có video trong ngày vượt 1.000 view">${crownSvg(13)}</span>`
+            : '';
         return `
           <td class="num">
             <div class="metric-stack">
-              <span class="num-val">${formatNumber(val)}</span>
+              <span class="views-row-inline">${crownMark}<span class="num-val">${formatNumber(val)}</span></span>
               ${badge}
             </div>
           </td>
@@ -1137,9 +1317,8 @@ function openHistoryModal(rowId) {
           <td><strong>#${i + 1}</strong><div class="status-sub">${escapeHtml(formatDateTime(curr.checkedAt) || '—')}</div></td>
           ${cell('followers')}
           ${cell('likes')}
-          ${cell('videos')}
           ${cell('following')}
-          ${cell('recentViews5')}
+          ${cell('todayViews')}
         </tr>
       `);
     }
@@ -1150,9 +1329,8 @@ function openHistoryModal(rowId) {
             <th>Lần check</th>
             <th class="num">Followers</th>
             <th class="num">Likes</th>
-            <th class="num">Video</th>
             <th class="num">Following</th>
-            <th class="num">View 5 video</th>
+            <th class="num">View trong ngày</th>
           </tr>
         </thead>
         <tbody>${rowsHtml.join('')}</tbody>
@@ -1168,7 +1346,10 @@ function closeHistoryModal() {
 
 async function fetchCheck(raw, force = true) {
   try {
-    const res = await fetch(`/api/check?username=${encodeURIComponent(raw)}&force=${force ? '1' : '0'}`);
+    const tzOffset = new Date().getTimezoneOffset();
+    const res = await fetch(
+      `/api/check?username=${encodeURIComponent(raw)}&force=${force ? '1' : '0'}&tzOffset=${encodeURIComponent(tzOffset)}`
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -1198,7 +1379,12 @@ async function fetchCheck(raw, force = true) {
 function applyResult(row, data) {
   const prevResult = row.result;
   const prevProfile = prevResult?.profile;
-  const prevViews5 = prevResult?.recentViews5;
+  const prevTodayViews = prevResult?.todayViews;
+  const prevTodayVideoCount = prevResult?.todayVideoCount;
+  const prevTodayMaxVideoViews = prevResult?.todayMaxVideoViews;
+  const prevTodayCrownCount = prevResult?.todayCrownCount ?? 0;
+  const prevHasCrown = Boolean(prevResult?.hasCrown);
+  const prevTodayDateKey = prevResult?.todayDateKey || '';
   const prevLastSuccessAt = row.lastSuccessAt || prevResult?.lastSuccessAt || '';
 
   // Seed history with previous result if somehow missing so delta is never lost
@@ -1212,12 +1398,21 @@ function applyResult(row, data) {
   const hasNewProfile = Boolean(data?.profile);
   const nextResult = { ...(data || {}), checkedAt };
 
+  const preservePrevTodayStats = () => {
+    if (numOrNull(nextResult.todayViews) === null && numOrNull(prevTodayViews) !== null) {
+      nextResult.todayViews = prevTodayViews;
+      nextResult.todayVideoCount = prevTodayVideoCount ?? null;
+      nextResult.todayMaxVideoViews = prevTodayMaxVideoViews ?? null;
+      nextResult.todayCrownCount = prevTodayCrownCount;
+      nextResult.hasCrown = prevHasCrown;
+      nextResult.todayDateKey = prevTodayDateKey;
+    }
+  };
+
   if (!hasNewProfile && prevProfile) {
     // Keep all metrics from the last successful check when this check fails
     nextResult.profile = prevProfile;
-    if (numOrNull(nextResult.recentViews5) === null) {
-      nextResult.recentViews5 = prevViews5 ?? null;
-    }
+    preservePrevTodayStats();
     nextResult.lastSuccessAt = prevLastSuccessAt;
   } else if (hasNewProfile && prevProfile) {
     nextResult.profile = { ...nextResult.profile };
@@ -1226,9 +1421,7 @@ function applyResult(row, data) {
         nextResult.profile[key] = prevProfile[key];
       }
     }
-    if (numOrNull(nextResult.recentViews5) === null) {
-      nextResult.recentViews5 = prevViews5 ?? null;
-    }
+    preservePrevTodayStats();
     nextResult.lastSuccessAt = checkedAt;
   } else if (hasNewProfile) {
     nextResult.lastSuccessAt = checkedAt;
@@ -1445,9 +1638,8 @@ function exportCsv() {
     'STT', 'Nhóm', 'Username', 'Nickname', 'Trạng thái',
     'Followers', '+/- Followers',
     'Likes', '+/- Likes',
-    'Video', '+/- Video',
     'Following', '+/- Following',
-    'Tổng view 5 video gần nhất', '+/- View 5 video',
+    'Tổng view video trong ngày', '+/- View trong ngày', 'Số video trong ngày', 'Vương miện (>1K view)',
     'Xác minh', 'Riêng tư', 'Note ghi chú', 'Link kênh cần note', 'Thông báo', 'Nguồn', 'Link hồ sơ', 'Thời gian kiểm tra'
   ];
   const lines = rows.map((row, i) => {
@@ -1456,9 +1648,9 @@ function exportCsv() {
     const username = p?.username || row.username || clientExtractKey(row.raw);
     const fInfo = getMetricInfo(row, 'followers');
     const lInfo = getMetricInfo(row, 'likes');
-    const vInfo = getMetricInfo(row, 'videos');
     const fwInfo = getMetricInfo(row, 'following');
-    const vwInfo = getMetricInfo(row, 'recentViews5');
+    const vwInfo = getMetricInfo(row, 'todayViews');
+    const crown = getRowCrownInfo(row);
     return [
       i + 1,
       state.activeGroup,
@@ -1467,9 +1659,10 @@ function exportCsv() {
       statusLabel,
       fInfo.value ?? '', formatDeltaPlain(fInfo.delta),
       lInfo.value ?? '', formatDeltaPlain(lInfo.delta),
-      vInfo.value ?? '', formatDeltaPlain(vInfo.delta),
       fwInfo.value ?? '', formatDeltaPlain(fwInfo.delta),
       vwInfo.value ?? '', formatDeltaPlain(vwInfo.delta),
+      crown.todayVideoCount ?? '',
+      crown.hasCrown ? 'Có 👑' : 'Không',
       p?.verified ? 'Có' : 'Không',
       p?.private ? 'Có' : 'Không',
       row.note || '',
@@ -1508,7 +1701,9 @@ function exportJson() {
       source: row.result?.source || '',
       checkedAt: row.result?.checkedAt || '',
       lastSuccessAt: row.lastSuccessAt || '',
-      recentViews5: getMetricValue(row, 'recentViews5'),
+      todayViews: getMetricValue(row, 'todayViews'),
+      todayVideoCount: getRowCrownInfo(row).todayVideoCount,
+      hasCrown: getRowCrownInfo(row).hasCrown,
       note: row.note || '',
       links: row.links || '',
       history: Array.isArray(row.history) ? row.history : [],
@@ -1731,6 +1926,35 @@ function bindEvents() {
       flushBeacon();
     }
   });
+
+  const topBar = $('tableScrollTop');
+  const wrap = $('tableWrap');
+  const table = $('resultsTable');
+  if (topBar && wrap) {
+    let syncingFrom = null;
+    topBar.addEventListener('scroll', () => {
+      if (syncingFrom === 'wrap') return;
+      syncingFrom = 'top';
+      wrap.scrollLeft = topBar.scrollLeft;
+      requestAnimationFrame(() => {
+        if (syncingFrom === 'top') syncingFrom = null;
+      });
+    });
+    wrap.addEventListener('scroll', () => {
+      if (syncingFrom === 'top') return;
+      syncingFrom = 'wrap';
+      topBar.scrollLeft = wrap.scrollLeft;
+      requestAnimationFrame(() => {
+        if (syncingFrom === 'wrap') syncingFrom = null;
+      });
+    });
+    window.addEventListener('resize', syncTableScrollWidth);
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(syncTableScrollWidth);
+      ro.observe(wrap);
+      if (table) ro.observe(table);
+    }
+  }
 }
 
 function hydrateInstantFromLocal() {

@@ -9,13 +9,15 @@ Công cụ web kiểm tra hàng loạt kênh TikTok (tối đa 50 kênh mỗi l�
 - Nhập tối đa 50 username/link TikTok mỗi mục (hỗ trợ `@username`, `username`, link kênh đầy đủ, link rút gọn `vm.tiktok.com`).
 - Kiểm tra song song 5 kênh mỗi lúc, hiển thị tiến độ và kết quả ngay khi từng kênh xong.
 - Hiển thị trạng thái: Hoạt động, Riêng tư, Không tồn tại, Bị khóa, Không hợp lệ, Lỗi kiểm tra.
-- Thống kê Followers, Likes, Video, Following, avatar, tên kênh, tick xác minh.
-- **Tổng view 5 video gần nhất** của mỗi kênh (cộng lượt xem 5 video mới nhất lấy từ TikTok).
-- **Giữ lại toàn bộ dữ liệu cũ và hiển thị mức tăng/giảm (+/-)** so với lần kiểm tra trước cho tất cả số liệu (Followers, Likes, Video, Following, Tổng view 5 video). Số liệu hiển thị đầy đủ đến từng đơn vị (không làm tròn K/M), mỗi kênh lưu lịch sử tối đa 100 lần kiểm tra; nếu lần kiểm tra mới bị lỗi thì vẫn giữ nguyên số liệu cũ.
+- Thống kê Followers, Likes, Following, avatar, tên kênh, tick xác minh.
+- **Tổng view các video mới nhất đăng trong ngày** của mỗi kênh (tự động loại video ghim cũ, chỉ cộng lượt xem các video đăng trong ngày hiện tại).
+- **Đánh dấu vương miện (👑)** cho các kênh có ít nhất 1 video đăng trong ngày vượt 1.000 view, kèm bộ lọc riêng để xem nhanh các kênh đạt vương miện.
+- **Giữ lại toàn bộ dữ liệu cũ và hiển thị mức tăng/giảm (+/-)** so với lần kiểm tra trước cho tất cả số liệu (Followers, Likes, Following, Tổng view video trong ngày). Số liệu hiển thị đầy đủ đến từng đơn vị (không làm tròn K/M), mỗi kênh lưu lịch sử tối đa 100 lần kiểm tra; nếu lần kiểm tra mới bị lỗi thì vẫn giữ nguyên số liệu cũ.
+- Bảng kết quả có **thanh kéo ngang ở cả đầu bảng và khung cuộn cố định vừa màn hình** (kèm tiêu đề cột dính ở trên) giúp kéo ngang xem toàn bộ các cột mà không phải cuộn xuống cuối trang.
 - Mỗi kênh có **ô Note ghi chú** và **ô Link kênh cần note nhiều dòng** riêng, tự động lưu lại cùng kênh.
 - Kiểm tra lại tự động khi TikTok trả lỗi tạm thời hoặc chặn theo vùng IP (retry nhiều lần, đổi User-Agent, dùng nguồn đọc dự phòng r.jina.ai, đối chiếu nhiều nguồn trước khi kết luận) để tránh báo nhầm kênh đang hoạt động thành "Không tồn tại".
 - Lọc theo trạng thái, tìm kiếm, kiểm tra lại từng kênh, xóa từng kênh, kiểm tra lại các kênh lỗi.
-- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục, kèm tổng view 5 video, note và link kênh.
+- Xuất kết quả ra CSV (mở tốt trong Excel) hoặc JSON theo từng mục, kèm tổng view video trong ngày, đánh dấu vương miện, note và link kênh.
 
 ## Chạy local
 
