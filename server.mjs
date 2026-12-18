@@ -937,8 +937,15 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
 
+    if (pathname === '/api/diag-jina' && req.method === 'GET') {
+      const username = (url.searchParams.get('username') || 'noelishevaoctavus').replace(/^@+/, '').trim();
+      const embed = await checkViaJinaEmbed(username);
+      const profile = await checkViaJinaProfile(username);
+      return sendJson(res, 200, { username, embed, profile });
+    }
+
     if (pathname === '/api/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS });
+      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS, build: '63e65c2' });
     }
 
     if (pathname === '/api/channels' && req.method === 'GET') {
