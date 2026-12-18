@@ -604,39 +604,57 @@ function sanitizeSavedRow(item) {
     : [];
   let status = VALID_STATUSES.has(item.status) ? item.status : 'pending';
   if (status === 'checking') status = 'pending';
-  const result = item.result && typeof item.result === 'object'
+  const rawResult = item.result && typeof item.result === 'object' ? item.result : null;
+  const sanitizedProfile = rawResult ? sanitizeSavedProfile(rawResult.profile) : null;
+  const sanitizedViews5 = rawResult ? sanitizeNullableNumber(rawResult.recentViews5) : null;
+  const resultStatus =
+    rawResult && VALID_STATUSES.has(rawResult.status) && rawResult.status !== 'checking'
+      ? rawResult.status
+      : status;
+  const hasUsefulResult = Boolean(
+    rawResult && (sanitizedProfile || sanitizedViews5 !== null || (resultStatus && resultStatus !== 'pending'))
+  );
+  const result = hasUsefulResult
     ? {
-        input: String(item.result.input || raw).slice(0, 500),
-        username: String(item.result.username || item.username || '').trim().slice(0, 64),
-        status: VALID_STATUSES.has(item.result.status) && item.result.status !== 'checking' ? item.result.status : status,
-        message: String(item.result.message || '').slice(0, 400),
-        profile: sanitizeSavedProfile(item.result.profile),
-        recentViews5: sanitizeNullableNumber(item.result.recentViews5),
-        source: String(item.result.source || '').slice(0, 30),
-        limited: Boolean(item.result.limited),
-        checkedAt: String(item.result.checkedAt || '').slice(0, 40)
+        input: String(rawResult.input || raw).slice(0, 500),
+        username: String(rawResult.username || item.username || '').trim().slice(0, 64),
+        status: resultStatus === 'pending' && sanitizedProfile ? (sanitizedProfile.private ? 'private' : 'ok') : resultStatus,
+        message: String(rawResult.message || '').slice(0, 400),
+        profile: sanitizedProfile,
+        recentViews5: sanitizedViews5,
+        source: String(rawResult.source || '').slice(0, 30),
+        limited: Boolean(rawResult.limited),
+        checkedAt: String(rawResult.checkedAt || '').slice(0, 40),
+        lastSuccessAt: String(rawResult.lastSuccessAt || item.lastSuccessAt || (sanitizedProfile ? rawResult.checkedAt || '' : '')).slice(0, 40)
       }
     : null;
-  if (result && result.status === 'pending') {
-    return {
-      raw,
-      username: String(item.username || result.username || '').trim().slice(0, 64),
-      status: 'pending',
-      result: null,
-      note,
-      links,
-      history
-    };
+  if (status === 'pending' && result && result.status && result.status !== 'pending') {
+    status = result.status;
   }
+  const lastSuccessAt = String(
+    item.lastSuccessAt || result?.lastSuccessAt || (history.length > 0 ? history[history.length - 1].checkedAt : '')
+  ).slice(0, 40);
   return {
     raw,
     username: String(item.username || result?.username || '').trim().slice(0, 64),
     status,
     result,
+    lastSuccessAt,
     note,
     links,
     history
   };
+}
+
+function sanitizeGroupMeta(input) {
+  const meta = {};
+  for (const group of SAVED_GROUPS) {
+    const entry = input?.[group];
+    meta[group] = {
+      lastCheckAt: entry && typeof entry === 'object' ? String(entry.lastCheckAt || '').slice(0, 40) : ''
+    };
+  }
+  return meta;
 }
 
 function sanitizeSavedGroups(input) {
@@ -665,24 +683,30 @@ async function readSavedChannels() {
     const parsed = JSON.parse(raw);
     return {
       groups: sanitizeSavedGroups(parsed?.groups || {}),
+      groupMeta: sanitizeGroupMeta(parsed?.groupMeta || {}),
       updatedAt: parsed?.updatedAt || null
     };
   } catch {
-    return { groups: { BKT: [], Mexico: [] }, updatedAt: null };
+    return {
+      groups: { BKT: [], Mexico: [] },
+      groupMeta: sanitizeGroupMeta({}),
+      updatedAt: null
+    };
   }
 }
 
-async function writeSavedChannels(inputGroups) {
+async function writeSavedChannels(inputGroups, inputGroupMeta = {}) {
   const groups = sanitizeSavedGroups(inputGroups);
+  const groupMeta = sanitizeGroupMeta(inputGroupMeta);
   const updatedAt = new Date().toISOString();
   writeQueue = writeQueue.catch(() => {}).then(async () => {
     await mkdir(DATA_DIR, { recursive: true });
     const tmpFile = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmpFile, JSON.stringify({ updatedAt, groups }, null, 2), 'utf8');
+    await writeFile(tmpFile, JSON.stringify({ updatedAt, groups, groupMeta }, null, 2), 'utf8');
     await rename(tmpFile, DATA_FILE);
   });
   await writeQueue;
-  return { groups, updatedAt };
+  return { groups, groupMeta, updatedAt };
 }
 
 function sendJson(res, status, payload) {
@@ -733,7 +757,7 @@ async function serveStatic(req, res, pathname) {
     const ext = path.extname(target).toLowerCase();
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
+      'Cache-Control': ext === '.html' || ext === '.js' || ext === '.css' ? 'no-cache' : 'public, max-age=3600'
     });
     res.end(data);
   } catch {
@@ -764,7 +788,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/channels' && (req.method === 'PUT' || req.method === 'POST')) {
       const rawBody = await readBody(req, 5_000_000);
       const body = rawBody ? JSON.parse(rawBody) : {};
-      const saved = await writeSavedChannels(body.groups || body);
+      const saved = await writeSavedChannels(body.groups || body, body.groupMeta || {});
       return sendJson(res, 200, { ok: true, ...saved });
     }
 

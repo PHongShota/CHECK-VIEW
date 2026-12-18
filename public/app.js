@@ -27,11 +27,15 @@ const SOURCE_LABEL = {
   network: 'Kết nối'
 };
 
+const METRIC_KEYS = ['followers', 'likes', 'videos', 'following', 'recentViews5'];
+
 const state = {
   groups: { BKT: [], Mexico: [] },
+  groupMeta: { BKT: { lastCheckAt: '' }, Mexico: { lastCheckAt: '' } },
   activeGroup: 'BKT',
   filter: 'all',
   search: '',
+  bulkEditorOpen: true,
   running: false,
   runGroup: null,
   runProgress: { total: 0, done: 0 },
@@ -44,6 +48,7 @@ let saveTimer = null;
 let persistChain = Promise.resolve();
 let dataVersion = 0;
 let savedVersion = 0;
+let userMutatedBeforeSync = false;
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -60,13 +65,15 @@ function formatNumber(value) {
   return n.toLocaleString('vi-VN');
 }
 
-function shortenNumber(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return '—';
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace('.', ',')}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace('.', ',')}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace('.', ',')}K`;
-  return n.toLocaleString('vi-VN');
+function formatDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `${hh}:${mm} ${dd}/${mo}`;
 }
 
 function formatTime(iso) {
@@ -90,7 +97,7 @@ function toast(message, type = '') {
     el.style.transform = 'translateY(6px)';
     el.style.transition = 'opacity .2s, transform .2s';
     setTimeout(() => el.remove(), 220);
-  }, 3200);
+  }, 3400);
 }
 
 function setSaveStatus(kind, text) {
@@ -116,9 +123,10 @@ function rowKey(row) {
   return String(row.username || clientExtractKey(row.raw) || row.raw || '').trim().toLowerCase();
 }
 
-function parseAccountLines(text) {
+function parseAccountLines(text, splitSpaces = false) {
+  const splitter = splitSpaces ? /[\n\r,;\s]+/ : /[\n\r,;]+/;
   const parts = String(text || '')
-    .split(/[\n\r,;]+/)
+    .split(splitter)
     .map((line) => line.trim())
     .filter(Boolean);
   const seen = new Set();
@@ -140,7 +148,7 @@ function numOrNull(value) {
 
 function normalizeSnapshot(snap) {
   if (!snap || typeof snap !== 'object') return null;
-  return {
+  const normalized = {
     checkedAt: String(snap.checkedAt || ''),
     followers: numOrNull(snap.followers),
     likes: numOrNull(snap.likes),
@@ -148,30 +156,52 @@ function normalizeSnapshot(snap) {
     following: numOrNull(snap.following),
     recentViews5: numOrNull(snap.recentViews5)
   };
+  const hasAny = METRIC_KEYS.some((k) => normalized[k] !== null);
+  return hasAny ? normalized : null;
 }
 
 function snapshotFromResult(result) {
-  if (!result || !result.profile) return null;
+  if (!result || typeof result !== 'object') return null;
   const p = result.profile;
-  return {
-    checkedAt: String(result.checkedAt || ''),
-    followers: numOrNull(p.followers),
-    likes: numOrNull(p.likes),
-    videos: numOrNull(p.videos),
-    following: numOrNull(p.following),
-    recentViews5: numOrNull(result.recentViews5)
-  };
+  if (!p && numOrNull(result.recentViews5) === null) return null;
+  return normalizeSnapshot({
+    checkedAt: String(result.lastSuccessAt || result.checkedAt || ''),
+    followers: p ? p.followers : null,
+    likes: p ? p.likes : null,
+    videos: p ? p.videos : null,
+    following: p ? p.following : null,
+    recentViews5: result.recentViews5
+  });
+}
+
+function dedupeAndSortHistory(list) {
+  const seen = new Set();
+  const clean = [];
+  for (const item of list) {
+    const snap = normalizeSnapshot(item);
+    if (!snap) continue;
+    const sig = `${snap.checkedAt}|${snap.followers}|${snap.likes}|${snap.videos}|${snap.following}|${snap.recentViews5}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    clean.push(snap);
+  }
+  clean.sort((a, b) => {
+    const ta = Date.parse(a.checkedAt || '') || 0;
+    const tb = Date.parse(b.checkedAt || '') || 0;
+    return ta - tb;
+  });
+  return clean.slice(-100);
 }
 
 function normalizeHistory(item, result) {
   const arr = Array.isArray(item?.history)
     ? item.history.map(normalizeSnapshot).filter(Boolean)
     : [];
-  if (arr.length === 0 && result?.profile) {
+  if (arr.length === 0 && result) {
     const seed = snapshotFromResult(result);
     if (seed) arr.push(seed);
   }
-  return arr.slice(-100);
+  return dedupeAndSortHistory(arr);
 }
 
 function getActiveRows() {
@@ -186,58 +216,115 @@ function normalizeStatus(raw) {
 
 function normalizeSavedResult(result, row) {
   if (!result || typeof result !== 'object') return null;
-  const status = normalizeStatus(result.status || row?.status);
-  if (status === 'pending') return null;
+  const hasProfile = Boolean(result.profile && typeof result.profile === 'object');
+  const hasViews = numOrNull(result.recentViews5) !== null;
+  let status = normalizeStatus(result.status || row?.status);
+  if (status === 'pending' && !hasProfile && !hasViews) return null;
+  if (status === 'pending' && hasProfile) {
+    status = result.profile.private ? 'private' : 'ok';
+  }
+  const checkedAt = String(result.checkedAt || '');
+  const lastSuccessAt = String(result.lastSuccessAt || row?.lastSuccessAt || (hasProfile ? checkedAt : ''));
   return {
     input: result.input || row?.raw || '',
     username: result.username || row?.username || '',
     status,
     message: result.message || '',
-    profile: result.profile || null,
-    recentViews5: result.recentViews5 ?? null,
+    profile: hasProfile ? result.profile : null,
+    recentViews5: numOrNull(result.recentViews5),
     source: result.source || '',
     limited: Boolean(result.limited),
-    checkedAt: result.checkedAt || ''
+    checkedAt,
+    lastSuccessAt
   };
 }
 
-function hydrateGroups(rawGroups) {
+function buildRowFromRawItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  const raw = String(item.raw || item.input || '').trim();
+  if (!raw) return null;
+  let status = normalizeStatus(item.status);
+  const result = normalizeSavedResult(item.result, {
+    raw,
+    username: item.username,
+    status,
+    lastSuccessAt: item.lastSuccessAt
+  });
+  if (status === 'pending' && result && result.status && result.status !== 'pending') {
+    status = result.status;
+  }
+  const history = normalizeHistory(item, result);
+  const lastSuccessAt = String(
+    item.lastSuccessAt || result?.lastSuccessAt || (history.length > 0 ? history[history.length - 1].checkedAt : '')
+  );
+  return {
+    id: state.nextRowId++,
+    raw,
+    username: String(item.username || result?.username || clientExtractKey(raw) || ''),
+    status,
+    checking: false,
+    result,
+    lastSuccessAt,
+    note: String(item.note || ''),
+    links: String(item.links || ''),
+    history
+  };
+}
+
+function hydrateGroups(rawGroups, rawGroupMeta = null) {
   for (const group of GROUPS) {
     const list = Array.isArray(rawGroups?.[group]) ? rawGroups[group] : [];
     const seen = new Set();
     const rows = [];
     for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      const raw = String(item.raw || item.input || '').trim();
-      if (!raw) continue;
-      const key = String(item.username || clientExtractKey(raw) || raw).trim().toLowerCase();
+      const row = buildRowFromRawItem(item);
+      if (!row) continue;
+      const key = rowKey(row);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      const status = normalizeStatus(item.status);
-      const result = normalizeSavedResult(item.result, { raw, username: item.username, status });
-      rows.push({
-        id: state.nextRowId++,
-        raw,
-        username: String(item.username || result?.username || clientExtractKey(raw) || ''),
-        status: result ? result.status : (status === 'pending' ? 'pending' : status),
-        result,
-        note: String(item.note || ''),
-        links: String(item.links || ''),
-        history: normalizeHistory(item, result)
-      });
+      rows.push(row);
       if (rows.length >= MAX_ACCOUNTS) break;
     }
     state.groups[group] = rows;
+    const explicitLast = rawGroupMeta?.[group]?.lastCheckAt || '';
+    state.groupMeta[group] = {
+      lastCheckAt: explicitLast || computeGroupLastCheckAt(rows)
+    };
   }
 }
 
+function computeGroupLastCheckAt(rows) {
+  let latestMs = 0;
+  let latestIso = '';
+  for (const row of rows || []) {
+    const candidates = [
+      row.result?.checkedAt,
+      row.lastSuccessAt,
+      row.history?.length ? row.history[row.history.length - 1].checkedAt : ''
+    ];
+    for (const iso of candidates) {
+      const ms = Date.parse(iso || '');
+      if (Number.isFinite(ms) && ms > latestMs) {
+        latestMs = ms;
+        latestIso = iso;
+      }
+    }
+  }
+  return latestIso;
+}
+
 function serializeRow(row) {
-  const status = normalizeStatus(row.status);
+  let status = normalizeStatus(row.status);
+  const result = row.result && typeof row.result === 'object' ? row.result : null;
+  if (status === 'pending' && result?.profile) {
+    status = result.profile.private ? 'private' : 'ok';
+  }
   return {
     raw: row.raw,
-    username: row.username || row.result?.username || clientExtractKey(row.raw),
+    username: row.username || result?.username || clientExtractKey(row.raw),
     status,
-    result: status === 'pending' ? null : row.result || null,
+    result,
+    lastSuccessAt: row.lastSuccessAt || result?.lastSuccessAt || '',
     note: row.note || '',
     links: row.links || '',
     history: Array.isArray(row.history) ? row.history.slice(-100) : []
@@ -252,12 +339,23 @@ function serializeGroups() {
   return groups;
 }
 
+function serializeGroupMeta() {
+  const meta = {};
+  for (const group of GROUPS) {
+    meta[group] = {
+      lastCheckAt: state.groupMeta[group]?.lastCheckAt || computeGroupLastCheckAt(state.groups[group])
+    };
+  }
+  return meta;
+}
+
 function saveLocal() {
   try {
     localStorage.setItem(
       LOCAL_KEY,
       JSON.stringify({
         groups: serializeGroups(),
+        groupMeta: serializeGroupMeta(),
         activeGroup: state.activeGroup,
         savedAt: new Date().toISOString()
       })
@@ -280,7 +378,9 @@ function loadLocal() {
 }
 
 function queuePersist(delay = 450) {
+  userMutatedBeforeSync = true;
   dataVersion += 1;
+  saveLocal();
   setSaveStatus('saving', 'Đang lưu...');
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
@@ -297,6 +397,7 @@ function persistNow() {
   saveLocal();
   const version = dataVersion;
   const snapshot = serializeGroups();
+  const groupMeta = serializeGroupMeta();
   persistChain = persistChain
     .catch(() => {})
     .then(async () => {
@@ -304,12 +405,12 @@ function persistNow() {
         const res = await fetch('/api/channels', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ groups: snapshot })
+          body: JSON.stringify({ groups: snapshot, groupMeta })
         });
         if (!res.ok) throw new Error('save failed');
         if (version > savedVersion) savedVersion = version;
         if (savedVersion >= dataVersion) {
-          setSaveStatus('saved', `Đã lưu lúc ${new Date().toLocaleTimeString('vi-VN')}`);
+          setSaveStatus('saved', `Đã tự động lưu lúc ${new Date().toLocaleTimeString('vi-VN')}`);
         }
       } catch {
         setSaveStatus('error', 'Đã lưu trên trình duyệt (chưa đồng bộ máy chủ)');
@@ -319,30 +420,181 @@ function persistNow() {
 }
 
 function flushBeacon() {
-  if (dataVersion <= savedVersion) return;
   saveLocal();
+  if (dataVersion <= savedVersion) return;
   try {
-    const blob = new Blob([JSON.stringify({ groups: serializeGroups() })], { type: 'application/json' });
+    const blob = new Blob(
+      [JSON.stringify({ groups: serializeGroups(), groupMeta: serializeGroupMeta() })],
+      { type: 'application/json' }
+    );
     navigator.sendBeacon('/api/channels', blob);
   } catch {
     return;
   }
 }
 
+function rowTimestamp(row) {
+  return Math.max(
+    Date.parse(row?.result?.checkedAt || '') || 0,
+    Date.parse(row?.lastSuccessAt || '') || 0,
+    row?.history?.length ? Date.parse(row.history[row.history.length - 1].checkedAt || '') || 0 : 0
+  );
+}
+
+function mergeSingleRow(primaryRow, secondaryRow) {
+  const tPrimary = rowTimestamp(primaryRow);
+  const tSecondary = rowTimestamp(secondaryRow);
+  const newer = tSecondary > tPrimary ? secondaryRow : primaryRow;
+  const older = newer === primaryRow ? secondaryRow : primaryRow;
+
+  const mergedHistory = dedupeAndSortHistory([
+    ...(Array.isArray(older.history) ? older.history : []),
+    ...(Array.isArray(newer.history) ? newer.history : [])
+  ]);
+
+  let mergedResult = newer.result;
+  if (!mergedResult && older.result) {
+    mergedResult = older.result;
+  } else if (mergedResult && older.result && !mergedResult.profile && older.result.profile) {
+    mergedResult = {
+      ...mergedResult,
+      profile: older.result.profile,
+      recentViews5: mergedResult.recentViews5 ?? older.result.recentViews5 ?? null
+    };
+  }
+
+  const lastSuccessAt =
+    (Date.parse(newer.lastSuccessAt || '') || 0) >= (Date.parse(older.lastSuccessAt || '') || 0)
+      ? newer.lastSuccessAt || older.lastSuccessAt || ''
+      : older.lastSuccessAt || newer.lastSuccessAt || '';
+
+  return {
+    id: primaryRow.id || state.nextRowId++,
+    raw: primaryRow.raw || secondaryRow.raw,
+    username: newer.username || older.username || clientExtractKey(primaryRow.raw),
+    status: newer.status !== 'pending' ? newer.status : older.status,
+    checking: Boolean(primaryRow.checking),
+    result: mergedResult,
+    lastSuccessAt,
+    note: primaryRow.note || secondaryRow.note || '',
+    links: primaryRow.links || secondaryRow.links || '',
+    history: mergedHistory
+  };
+}
+
+function mergeGroupRows(localRows, serverRawList) {
+  const serverRows = (Array.isArray(serverRawList) ? serverRawList : [])
+    .map(buildRowFromRawItem)
+    .filter(Boolean);
+
+  if (localRows.length === 0) return { rows: serverRows.slice(0, MAX_ACCOUNTS), changedLocal: serverRows.length > 0, needsServerPush: false };
+  if (serverRows.length === 0) return { rows: localRows, changedLocal: false, needsServerPush: true };
+
+  const serverMap = new Map();
+  for (const sr of serverRows) {
+    const k = rowKey(sr);
+    if (k && !serverMap.has(k)) serverMap.set(k, sr);
+  }
+
+  const merged = [];
+  const seen = new Set();
+  let changedLocal = false;
+  let needsServerPush = false;
+
+  for (const lr of localRows) {
+    const k = rowKey(lr);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    const sr = serverMap.get(k);
+    if (sr) {
+      const m = mergeSingleRow(lr, sr);
+      if (rowTimestamp(sr) > rowTimestamp(lr) || m.history.length > lr.history.length || (!lr.note && sr.note) || (!lr.links && sr.links)) {
+        changedLocal = true;
+      }
+      if (rowTimestamp(lr) > rowTimestamp(sr) || m.history.length > sr.history.length || (lr.note && !sr.note) || (lr.links && !sr.links)) {
+        needsServerPush = true;
+      }
+      merged.push(m);
+    } else {
+      needsServerPush = true;
+      merged.push(lr);
+    }
+    if (merged.length >= MAX_ACCOUNTS) break;
+  }
+
+  // Add channels that exist on server only (if user hasn't explicitly modified local list before sync)
+  if (!userMutatedBeforeSync) {
+    for (const sr of serverRows) {
+      if (merged.length >= MAX_ACCOUNTS) break;
+      const k = rowKey(sr);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      merged.push(sr);
+      changedLocal = true;
+    }
+  }
+
+  return { rows: merged, changedLocal, needsServerPush };
+}
+
 function updateInputCounter() {
-  const rawText = $('accountsInput').value;
-  const accounts = parseAccountLines(rawText);
+  const rows = getActiveRows();
+  const count = state.bulkEditorOpen ? parseAccountLines($('accountsInput').value).length : rows.length;
   const counter = $('inputCounter');
-  const over = accounts.length > MAX_ACCOUNTS;
+  const over = count > MAX_ACCOUNTS;
   counter.textContent = over
-    ? `${accounts.length} / ${MAX_ACCOUNTS} kênh (vượt giới hạn)`
-    : `${accounts.length} / ${MAX_ACCOUNTS} kênh`;
-  counter.classList.toggle('full', accounts.length >= MAX_ACCOUNTS);
+    ? `${count} / ${MAX_ACCOUNTS} kênh (vượt giới hạn)`
+    : `${count} / ${MAX_ACCOUNTS} kênh`;
+  counter.classList.toggle('full', count >= MAX_ACCOUNTS);
   if (over && !state.overflowWarned) {
     state.overflowWarned = true;
     toast(`Tối đa ${MAX_ACCOUNTS} kênh mỗi mục — chỉ ${MAX_ACCOUNTS} kênh đầu tiên được lưu`, 'warn');
   }
   if (!over) state.overflowWarned = false;
+}
+
+function renderInputPanelState() {
+  const rows = getActiveRows();
+  const hasSaved = rows.length > 0;
+  const bulkEl = $('bulkEditor');
+  const quickEl = $('quickAddBar');
+  const toggleBtnLabel = $('btnToggleBulkLabel');
+  const startLabel = $('btnStartLabel');
+  const subtitle = $('inputCardSubtitle');
+  const lastCheckEl = $('lastCheckBadge');
+
+  if (!hasSaved) {
+    state.bulkEditorOpen = true;
+  }
+
+  if (bulkEl) bulkEl.classList.toggle('hidden', !state.bulkEditorOpen);
+  if (quickEl) quickEl.classList.toggle('hidden', !hasSaved);
+  if (toggleBtnLabel) {
+    toggleBtnLabel.textContent = state.bulkEditorOpen && hasSaved ? 'Ẩn ô sửa danh sách' : 'Sửa danh sách ID';
+  }
+  if ($('btnToggleBulk')) {
+    $('btnToggleBulk').disabled = !hasSaved;
+  }
+  if (startLabel) {
+    startLabel.textContent = hasSaved ? `Kiểm tra tất cả (${rows.length} kênh)` : 'Lưu & Kiểm tra tất cả';
+  }
+  if (subtitle) {
+    subtitle.textContent = hasSaved
+      ? `Đã lưu cố định ${rows.length} kênh — lần sau vào không cần nhập lại, chỉ cần bấm Kiểm tra tất cả để cập nhật và xem +/-.`
+      : 'Chỉ cần nhập ID 1 lần — danh sách và số liệu lần check gần nhất sẽ tự động giữ nguyên cho các lần vào sau.';
+  }
+
+  const lastAt = state.groupMeta[state.activeGroup]?.lastCheckAt || computeGroupLastCheckAt(rows);
+  if (lastCheckEl) {
+    if (lastAt) {
+      lastCheckEl.textContent = `Check gần nhất: ${formatDateTime(lastAt)}`;
+      lastCheckEl.classList.add('has-time');
+    } else {
+      lastCheckEl.textContent = 'Chưa check lần nào';
+      lastCheckEl.classList.remove('has-time');
+    }
+  }
+  updateInputCounter();
 }
 
 function syncTextareaFromRows() {
@@ -372,7 +624,9 @@ function syncRowsFromTextarea() {
       raw,
       username: clientExtractKey(raw),
       status: 'pending',
+      checking: false,
       result: null,
+      lastSuccessAt: '',
       note: '',
       links: '',
       history: []
@@ -382,17 +636,200 @@ function syncRowsFromTextarea() {
   updateInputCounter();
 }
 
+function quickAddChannels() {
+  if (state.running) {
+    toast('Đang có lượt kiểm tra chạy, vui lòng chờ xong rồi thêm kênh', 'warn');
+    return;
+  }
+  const input = $('quickAddInput');
+  const rawText = input.value.trim();
+  if (!rawText) {
+    toast('Nhập username hoặc link kênh TikTok cần thêm', 'warn');
+    input.focus();
+    return;
+  }
+  const parsed = parseAccountLines(rawText, true);
+  if (parsed.length === 0) {
+    toast('Không đọc được ID kênh hợp lệ', 'error');
+    return;
+  }
+  const rows = getActiveRows();
+  const existingKeys = new Set(rows.map(rowKey));
+  const addedRows = [];
+  let duplicates = 0;
+  let skippedLimit = 0;
+
+  for (const raw of parsed) {
+    const key = clientExtractKey(raw) || raw.toLowerCase();
+    if (!key) continue;
+    if (existingKeys.has(key)) {
+      duplicates += 1;
+      continue;
+    }
+    if (rows.length + addedRows.length >= MAX_ACCOUNTS) {
+      skippedLimit += 1;
+      continue;
+    }
+    existingKeys.add(key);
+    addedRows.push({
+      id: state.nextRowId++,
+      raw,
+      username: clientExtractKey(raw),
+      status: 'pending',
+      checking: false,
+      result: null,
+      lastSuccessAt: '',
+      note: '',
+      links: '',
+      history: []
+    });
+  }
+
+  if (addedRows.length === 0) {
+    if (skippedLimit > 0) {
+      toast(`Mục ${state.activeGroup} đã đạt tối đa ${MAX_ACCOUNTS} kênh`, 'warn');
+    } else if (duplicates > 0) {
+      toast('Kênh này đã có sẵn trong danh sách đã lưu', 'warn');
+    }
+    return;
+  }
+
+  state.groups[state.activeGroup] = [...rows, ...addedRows];
+  input.value = '';
+  syncTextareaFromRows();
+  queuePersist(150);
+  renderAll();
+
+  const noteParts = [`Đã thêm và lưu ${addedRows.length} kênh mới`];
+  if (duplicates > 0) noteParts.push(`bỏ qua ${duplicates} kênh trùng`);
+  if (skippedLimit > 0) noteParts.push(`${skippedLimit} kênh vượt giới hạn ${MAX_ACCOUNTS}`);
+  toast(noteParts.join(' • '));
+
+  // Automatically check only the newly added channels so their stats populate immediately
+  runRows(state.activeGroup, addedRows);
+}
+
 function computeCounts(rows = getActiveRows()) {
   const counts = { total: rows.length, ok: 0, private: 0, issue: 0, pending: 0, completed: 0 };
   for (const row of rows) {
+    if (row.checking) {
+      counts.pending += 1;
+      if (row.status !== 'pending') counts.completed += 1;
+      continue;
+    }
     const s = row.status || 'pending';
     if (s === 'ok') counts.ok += 1;
     else if (s === 'private') counts.private += 1;
     else if (s === 'not_found' || s === 'banned' || s === 'invalid' || s === 'error') counts.issue += 1;
     else counts.pending += 1;
-    if (s !== 'pending' && s !== 'checking') counts.completed += 1;
+    if (s !== 'pending') counts.completed += 1;
   }
   return counts;
+}
+
+function getMetricValue(row, key) {
+  let value = null;
+  if (key === 'recentViews5') value = numOrNull(row.result?.recentViews5);
+  else if (row.result?.profile) value = numOrNull(row.result.profile[key]);
+  if (value !== null) return value;
+  const history = Array.isArray(row.history) ? row.history : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const hv = numOrNull(history[i][key]);
+    if (hv !== null) return hv;
+  }
+  return null;
+}
+
+function getMetricInfo(row, key) {
+  const value = getMetricValue(row, key);
+  if (value === null) {
+    return { value: null, delta: null, prevValue: null, prevAt: '', currAt: '', hasBaseline: false };
+  }
+  const history = Array.isArray(row.history) ? row.history : [];
+  let currIdx = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (numOrNull(history[i][key]) !== null) {
+      currIdx = i;
+      break;
+    }
+  }
+  if (currIdx < 0) {
+    return { value, delta: null, prevValue: null, prevAt: '', currAt: row.lastSuccessAt || '', hasBaseline: false };
+  }
+  const currVal = numOrNull(history[currIdx][key]);
+  const currAt = history[currIdx].checkedAt || '';
+  for (let i = currIdx - 1; i >= 0; i--) {
+    const prevVal = numOrNull(history[i][key]);
+    if (prevVal !== null) {
+      return {
+        value,
+        delta: currVal - prevVal,
+        prevValue: prevVal,
+        prevAt: history[i].checkedAt || '',
+        currAt,
+        hasBaseline: true
+      };
+    }
+  }
+  return { value, delta: null, prevValue: null, prevAt: '', currAt, hasBaseline: false };
+}
+
+function renderDeltaBadgeHtml(delta, hasBaseline, title = '') {
+  if (delta !== null) {
+    const cls = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
+    const text = delta > 0 ? `▲ +${formatNumber(delta)}` : delta < 0 ? `▼ -${formatNumber(Math.abs(delta))}` : '±0';
+    return `<span class="metric-delta ${cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</span>`;
+  }
+  if (!hasBaseline) {
+    return `<span class="metric-delta baseline" title="Lần check đầu tiên — bấm kiểm tra lại để hiện tăng/giảm (+/-)">Mốc đầu</span>`;
+  }
+  return '';
+}
+
+function renderMetricSummary() {
+  const rows = getActiveRows();
+  const defs = [
+    { key: 'followers', valId: 'sumFollowers', deltaId: 'deltaSumFollowers' },
+    { key: 'likes', valId: 'sumLikes', deltaId: 'deltaSumLikes' },
+    { key: 'videos', valId: 'sumVideos', deltaId: 'deltaSumVideos' },
+    { key: 'recentViews5', valId: 'sumViews5', deltaId: 'deltaSumViews5' }
+  ];
+
+  for (const def of defs) {
+    let total = 0;
+    let hasValue = false;
+    let deltaSum = 0;
+    let hasDelta = false;
+    for (const row of rows) {
+      const info = getMetricInfo(row, def.key);
+      if (info.value !== null) {
+        total += info.value;
+        hasValue = true;
+      }
+      if (info.delta !== null) {
+        deltaSum += info.delta;
+        hasDelta = true;
+      }
+    }
+    const valEl = $(def.valId);
+    const deltaEl = $(def.deltaId);
+    if (valEl) valEl.textContent = hasValue ? formatNumber(total) : '—';
+    if (deltaEl) {
+      if (hasDelta) {
+        deltaEl.className = `metric-delta ${deltaSum > 0 ? 'up' : deltaSum < 0 ? 'down' : 'flat'}`;
+        deltaEl.textContent =
+          deltaSum > 0
+            ? `▲ +${formatNumber(deltaSum)}`
+            : deltaSum < 0
+              ? `▼ -${formatNumber(Math.abs(deltaSum))}`
+              : '±0';
+        deltaEl.title = 'Tổng mức thay đổi (+/-) so với lần check trước của các kênh có dữ liệu';
+      } else {
+        deltaEl.className = 'metric-delta hidden';
+        deltaEl.textContent = '';
+      }
+    }
+  }
 }
 
 function renderGroupTabs() {
@@ -421,9 +858,10 @@ function renderStats() {
   $('countOk').textContent = c.ok;
   $('countPrivate').textContent = c.private;
   $('countIssue').textContent = c.issue;
+  const hasAnyRows = c.total > 0;
   const hasCompleted = c.completed > 0;
   $('btnExportCsv').disabled = !hasCompleted;
-  $('btnExportJson').disabled = !hasCompleted;
+  $('btnExportJson').disabled = !hasAnyRows && GROUPS.every((g) => (state.groups[g] || []).length === 0);
   const hasIssue = getActiveRows().some((r) => ['error', 'not_found', 'banned', 'invalid'].includes(r.status));
   $('btnRetryFailed').disabled = state.running || !hasIssue;
 }
@@ -468,6 +906,8 @@ function rowMatchesFilter(row) {
     row.username,
     profile?.username,
     profile?.nickname,
+    row.note,
+    row.links,
     row.result?.message,
     row.result?.source
   ]
@@ -478,14 +918,30 @@ function rowMatchesFilter(row) {
 }
 
 function statusBadgeHtml(row) {
-  const s = row.status || 'pending';
-  const meta = STATUS_META[s] || STATUS_META.pending;
+  const displayStatus = row.checking ? 'checking' : row.status || 'pending';
+  const meta = STATUS_META[displayStatus] || STATUS_META.pending;
   const titleParts = [];
   if (row.result?.message) titleParts.push(row.result.message);
   if (row.result?.source) titleParts.push(`Nguồn: ${SOURCE_LABEL[row.result.source] || row.result.source}`);
-  if (row.result?.checkedAt) titleParts.push(formatTime(row.result.checkedAt));
+  if (row.result?.checkedAt) titleParts.push(`Kiểm tra: ${formatDateTime(row.result.checkedAt)}`);
   const title = titleParts.join(' • ');
-  return `<span class="status-badge ${meta.cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(meta.label)}</span>`;
+
+  let subHtml = '';
+  const lastOkTime = row.lastSuccessAt || row.result?.lastSuccessAt || '';
+  if (row.checking && lastOkTime) {
+    subHtml = `<span class="status-sub">Giữ số lúc ${escapeHtml(formatDateTime(lastOkTime))}</span>`;
+  } else if (['error', 'not_found', 'banned'].includes(row.status) && row.result?.profile && lastOkTime) {
+    subHtml = `<span class="status-sub warn">Giữ số cũ • ${escapeHtml(formatDateTime(lastOkTime))}</span>`;
+  } else if (row.result?.checkedAt) {
+    subHtml = `<span class="status-sub">${escapeHtml(formatDateTime(row.result.checkedAt))}</span>`;
+  }
+
+  return `
+    <div class="status-cell-stack">
+      <span class="status-badge ${meta.cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(meta.label)}</span>
+      ${subHtml}
+    </div>
+  `;
 }
 
 function channelCellHtml(row) {
@@ -518,57 +974,26 @@ function channelCellHtml(row) {
   `;
 }
 
-function getMetricValue(row, key) {
-  let value = null;
-  if (key === 'recentViews5') value = numOrNull(row.result?.recentViews5);
-  else if (row.result?.profile) value = numOrNull(row.result.profile[key]);
-  if (value !== null) return value;
-  const history = Array.isArray(row.history) ? row.history : [];
-  for (let i = history.length - 1; i >= 0; i--) {
-    const hv = numOrNull(history[i][key]);
-    if (hv !== null) return hv;
-  }
-  return null;
-}
-
-function getMetricDelta(row, key) {
-  const history = Array.isArray(row.history) ? row.history : [];
-  let currIdx = -1;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (numOrNull(history[i][key]) !== null) {
-      currIdx = i;
-      break;
-    }
-  }
-  if (currIdx <= 0) return null;
-  const curr = numOrNull(history[currIdx][key]);
-  for (let i = currIdx - 1; i >= 0; i--) {
-    const prev = numOrNull(history[i][key]);
-    if (prev !== null) return curr - prev;
-  }
-  return null;
-}
-
 function metricCellHtml(row, key, label) {
-  const rawVal = getMetricValue(row, key);
-  if (rawVal === null || rawVal === undefined) {
+  const info = getMetricInfo(row, key);
+  if (info.value === null) {
     return '<td class="num metric-cell"><span class="num-val dim">—</span></td>';
   }
-  const value = Number(rawVal) || 0;
-  const delta = getMetricDelta(row, key);
-  let deltaHtml = '';
-  let title = `${label}: ${formatNumber(value)}`;
-  if (delta !== null) {
-    const cls = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
-    const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
-    const abs = Math.abs(delta);
-    deltaHtml = `<span class="metric-delta ${cls}" title="So với lần kiểm tra trước">${sign}${formatNumber(abs)}</span>`;
-    title += ` (lần trước: ${formatNumber(value - delta)})`;
+  let title = `${label}: ${formatNumber(info.value)}`;
+  let deltaTitle = '';
+  if (info.delta !== null) {
+    const sign = info.delta > 0 ? '+' : info.delta < 0 ? '-' : '±';
+    const prevTime = info.prevAt ? ` (${formatDateTime(info.prevAt)})` : '';
+    deltaTitle = `Lần trước${prevTime}: ${formatNumber(info.prevValue)} → Hiện tại: ${formatNumber(info.value)} (${sign}${formatNumber(Math.abs(info.delta))})`;
+    title += ` • ${deltaTitle}`;
+  } else {
+    title += ' • Mốc đầu tiên (bấm kiểm tra lại để xem +/-)';
   }
+  const deltaHtml = renderDeltaBadgeHtml(info.delta, info.hasBaseline, deltaTitle);
   return `
     <td class="num metric-cell" title="${escapeHtml(title)}">
       <div class="metric-stack">
-        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${formatNumber(value)}</span>
+        <span class="num-val${key === 'recentViews5' ? ' views-val' : ''}">${formatNumber(info.value)}</span>
         ${deltaHtml}
       </div>
     </td>
@@ -595,15 +1020,22 @@ function actionCellHtml(row) {
   const profile = row.result?.profile;
   const username = profile?.username || row.username;
   const disabled = state.running ? ' disabled' : '';
+  const historyCount = Array.isArray(row.history) ? row.history.length : 0;
   const openLink = username
     ? `<a class="icon-btn" href="https://www.tiktok.com/@${encodeURIComponent(username)}" target="_blank" rel="noopener noreferrer" title="Mở kênh TikTok">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
       </a>`
     : '';
+  const historyBtn = `
+    <button class="icon-btn btn-history" type="button" data-row-id="${row.id}" title="Xem lịch sử biến động (${historyCount} lần check)"${historyCount === 0 ? ' disabled' : ''}>
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15 14"></polyline></svg>
+    </button>
+  `;
   return `
     <td class="col-action">
       <div class="row-actions">
         ${openLink}
+        ${historyBtn}
         <button class="icon-btn btn-recheck" type="button" data-row-id="${row.id}" title="Kiểm tra lại kênh này"${disabled}>
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
         </button>
@@ -627,7 +1059,7 @@ function renderTable() {
       empty.querySelector('p').textContent = 'Thử đổi bộ lọc hoặc xóa ô tìm kiếm để xem các kênh khác.';
     } else {
       empty.querySelector('h3').textContent = `Mục ${state.activeGroup} chưa có kênh nào`;
-      empty.querySelector('p').innerHTML = 'Dán danh sách kênh TikTok ở ô phía trên rồi bấm <strong>Kiểm tra tất cả</strong>. Danh sách và kết quả sẽ được tự động ghi nhớ.';
+      empty.querySelector('p').innerHTML = 'Dán danh sách kênh TikTok ở ô phía trên 1 lần duy nhất rồi bấm <strong>Lưu &amp; Kiểm tra tất cả</strong>. Các lần sau vào không cần nhập lại.';
     }
     return;
   }
@@ -655,10 +1087,83 @@ function renderTable() {
 
 function renderAll() {
   renderGroupTabs();
+  renderInputPanelState();
+  renderMetricSummary();
   renderStats();
   renderProgress();
   updateServicePill();
   renderTable();
+}
+
+function openHistoryModal(rowId) {
+  const row = getActiveRows().find((r) => r.id === rowId);
+  if (!row) return;
+  const history = Array.isArray(row.history) ? row.history : [];
+  const profile = row.result?.profile;
+  const label = profile?.nickname ? `${profile.nickname} (@${row.username || profile.username})` : `@${row.username || row.raw}`;
+  $('historyModalTitle').textContent = `Lịch sử biến động — ${label}`;
+  $('historyModalSub').textContent = `Tổng ${history.length} lần kiểm tra có số liệu (hiển thị mới nhất ở trên cùng)`;
+
+  const body = $('historyModalBody');
+  if (history.length === 0) {
+    body.innerHTML = '<p class="muted">Chưa có lịch sử kiểm tra cho kênh này.</p>';
+  } else {
+    const rowsHtml = [];
+    for (let i = history.length - 1; i >= 0; i--) {
+      const curr = history[i];
+      const cell = (key) => {
+        const val = numOrNull(curr[key]);
+        if (val === null) return '<td class="num"><span class="num-val dim">—</span></td>';
+        let delta = null;
+        for (let j = i - 1; j >= 0; j--) {
+          const pv = numOrNull(history[j][key]);
+          if (pv !== null) {
+            delta = val - pv;
+            break;
+          }
+        }
+        const badge = delta !== null ? renderDeltaBadgeHtml(delta, true) : '';
+        return `
+          <td class="num">
+            <div class="metric-stack">
+              <span class="num-val">${formatNumber(val)}</span>
+              ${badge}
+            </div>
+          </td>
+        `;
+      };
+      rowsHtml.push(`
+        <tr>
+          <td><strong>#${i + 1}</strong><div class="status-sub">${escapeHtml(formatDateTime(curr.checkedAt) || '—')}</div></td>
+          ${cell('followers')}
+          ${cell('likes')}
+          ${cell('videos')}
+          ${cell('following')}
+          ${cell('recentViews5')}
+        </tr>
+      `);
+    }
+    body.innerHTML = `
+      <table class="history-table">
+        <thead>
+          <tr>
+            <th>Lần check</th>
+            <th class="num">Followers</th>
+            <th class="num">Likes</th>
+            <th class="num">Video</th>
+            <th class="num">Following</th>
+            <th class="num">View 5 video</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml.join('')}</tbody>
+      </table>
+    `;
+  }
+  $('historyModal').classList.remove('hidden');
+}
+
+function closeHistoryModal() {
+  $('historyModal').classList.add('hidden');
 }
 
 async function fetchCheck(raw, force = true) {
@@ -694,35 +1199,55 @@ function applyResult(row, data) {
   const prevResult = row.result;
   const prevProfile = prevResult?.profile;
   const prevViews5 = prevResult?.recentViews5;
-  const nextResult = { ...(data || {}) };
-  if (!nextResult.profile && prevProfile) {
+  const prevLastSuccessAt = row.lastSuccessAt || prevResult?.lastSuccessAt || '';
+
+  // Seed history with previous result if somehow missing so delta is never lost
+  row.history = Array.isArray(row.history) ? row.history : [];
+  if (row.history.length === 0 && prevResult) {
+    const seed = snapshotFromResult(prevResult);
+    if (seed) row.history.push(seed);
+  }
+
+  const checkedAt = data?.checkedAt || new Date().toISOString();
+  const hasNewProfile = Boolean(data?.profile);
+  const nextResult = { ...(data || {}), checkedAt };
+
+  if (!hasNewProfile && prevProfile) {
+    // Keep all metrics from the last successful check when this check fails
     nextResult.profile = prevProfile;
-    if (nextResult.recentViews5 === null || nextResult.recentViews5 === undefined) {
+    if (numOrNull(nextResult.recentViews5) === null) {
       nextResult.recentViews5 = prevViews5 ?? null;
     }
-  } else if (nextResult.profile && prevProfile) {
+    nextResult.lastSuccessAt = prevLastSuccessAt;
+  } else if (hasNewProfile && prevProfile) {
     nextResult.profile = { ...nextResult.profile };
     for (const key of ['followers', 'following', 'likes', 'videos', 'avatar', 'signature', 'verified', 'private']) {
       if (nextResult.profile[key] === null || nextResult.profile[key] === undefined) {
         nextResult.profile[key] = prevProfile[key];
       }
     }
-    if (nextResult.recentViews5 === null || nextResult.recentViews5 === undefined) {
+    if (numOrNull(nextResult.recentViews5) === null) {
       nextResult.recentViews5 = prevViews5 ?? null;
     }
+    nextResult.lastSuccessAt = checkedAt;
+  } else if (hasNewProfile) {
+    nextResult.lastSuccessAt = checkedAt;
+  } else {
+    nextResult.lastSuccessAt = prevLastSuccessAt;
   }
+
   row.result = nextResult;
+  row.lastSuccessAt = nextResult.lastSuccessAt || prevLastSuccessAt;
   row.status = normalizeStatus(data?.status || 'error');
   if (row.status === 'pending') row.status = 'error';
   if (data?.username) row.username = data.username;
   if (data?.profile?.username) row.username = data.profile.username;
 
+  // Record raw metrics returned by THIS check into history for accurate +/- delta
   const snapshot = snapshotFromResult(data);
-  const hasMetric = snapshot && ['followers', 'likes', 'videos', 'following', 'recentViews5'].some((k) => snapshot[k] !== null);
-  if (hasMetric) {
-    row.history = Array.isArray(row.history) ? row.history : [];
+  if (snapshot) {
     row.history.push(snapshot);
-    if (row.history.length > 100) row.history = row.history.slice(-100);
+    row.history = dedupeAndSortHistory(row.history);
   }
 }
 
@@ -756,11 +1281,13 @@ async function runRows(group, targets) {
     while (cursor < queue.length) {
       if (token !== state.runToken) return;
       const row = queue[cursor++];
-      row.status = 'checking';
+      row.checking = true;
       renderAll();
       const data = await fetchCheck(row.raw, true);
       if (token !== state.runToken) return;
+      row.checking = false;
       applyResult(row, data);
+      state.groupMeta[group] = { lastCheckAt: new Date().toISOString() };
       state.runProgress.done += 1;
       queuePersist(250);
       renderAll();
@@ -772,11 +1299,17 @@ async function runRows(group, targets) {
     const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker());
     await Promise.all(workers);
   } finally {
+    for (const row of list) row.checking = false;
     if (token === state.runToken) {
       state.running = false;
       state.runGroup = null;
+      state.groupMeta[group] = { lastCheckAt: new Date().toISOString() };
       $('btnStart').disabled = false;
       setGroupSwitchDisabled(false);
+      // After first successful save & check, collapse bulk editor so next visits focus on saved table
+      if ((state.groups[group] || []).length > 0) {
+        state.bulkEditorOpen = false;
+      }
       renderAll();
       await persistNow();
       const counts = computeCounts(state.groups[group] || []);
@@ -790,18 +1323,28 @@ function startCheck() {
     toast('Đang có lượt kiểm tra chạy, vui lòng chờ xong', 'warn');
     return;
   }
-  const accounts = parseAccountLines($('accountsInput').value);
-  if (accounts.length === 0) {
+  if (state.bulkEditorOpen) {
+    const accounts = parseAccountLines($('accountsInput').value);
+    if (accounts.length === 0) {
+      toast('Hãy nhập ít nhất 1 username hoặc link TikTok', 'error');
+      $('accountsInput').focus();
+      return;
+    }
+    if (accounts.length > MAX_ACCOUNTS) {
+      toast(`Tối đa ${MAX_ACCOUNTS} kênh mỗi mục — chỉ kiểm tra ${MAX_ACCOUNTS} kênh đầu tiên`, 'warn');
+    }
+    syncRowsFromTextarea();
+  }
+  const rows = getActiveRows();
+  if (rows.length === 0) {
+    state.bulkEditorOpen = true;
+    renderInputPanelState();
     toast('Hãy nhập ít nhất 1 username hoặc link TikTok', 'error');
     $('accountsInput').focus();
     return;
   }
-  if (accounts.length > MAX_ACCOUNTS) {
-    toast(`Tối đa ${MAX_ACCOUNTS} kênh mỗi mục — chỉ kiểm tra ${MAX_ACCOUNTS} kênh đầu tiên`, 'warn');
-  }
-  syncRowsFromTextarea();
   queuePersist(200);
-  runRows(state.activeGroup, getActiveRows());
+  runRows(state.activeGroup, rows);
 }
 
 function retryFailed() {
@@ -835,6 +1378,9 @@ function deleteRow(rowId) {
   if (!row) return;
   if ((row.note || row.links) && !window.confirm('Kênh này có note/link đã ghi. Xóa kênh khỏi danh sách?')) return;
   state.groups[state.activeGroup] = rows.filter((r) => r.id !== rowId);
+  if (state.groups[state.activeGroup].length === 0) {
+    state.bulkEditorOpen = true;
+  }
   syncTextareaFromRows();
   queuePersist(150);
   renderAll();
@@ -847,10 +1393,13 @@ function switchGroup(group) {
     toast(`Đang kiểm tra mục ${state.runGroup || state.activeGroup}, vui lòng chờ xong rồi chuyển mục`, 'warn');
     return;
   }
-  syncRowsFromTextarea();
+  if (state.bulkEditorOpen) {
+    syncRowsFromTextarea();
+  }
   state.activeGroup = group;
   state.filter = 'all';
   state.search = '';
+  state.bulkEditorOpen = getActiveRows().length === 0;
   $('searchInput').value = '';
   document.querySelectorAll('.filter-tab').forEach((tab) => {
     tab.classList.toggle('active', tab.dataset.filter === 'all');
@@ -879,31 +1428,48 @@ function downloadFile(content, filename, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function formatDeltaPlain(delta) {
+  if (delta === null || delta === undefined) return '';
+  if (delta > 0) return `+${delta}`;
+  if (delta < 0) return `${delta}`;
+  return '0';
+}
+
 function exportCsv() {
-  const rows = getActiveRows().filter((r) => r.status !== 'pending' && r.status !== 'checking');
+  const rows = getActiveRows().filter((r) => r.status !== 'pending');
   if (rows.length === 0) {
     toast('Chưa có kết quả để xuất', 'warn');
     return;
   }
   const header = [
-    'STT', 'Nhóm', 'Username', 'Nickname', 'Trạng thái', 'Followers', 'Likes', 'Video', 'Following',
-    'Tổng view 5 video gần nhất', 'Xác minh', 'Riêng tư', 'Note ghi chú', 'Link kênh cần note', 'Thông báo', 'Nguồn', 'Link hồ sơ', 'Thời gian kiểm tra'
+    'STT', 'Nhóm', 'Username', 'Nickname', 'Trạng thái',
+    'Followers', '+/- Followers',
+    'Likes', '+/- Likes',
+    'Video', '+/- Video',
+    'Following', '+/- Following',
+    'Tổng view 5 video gần nhất', '+/- View 5 video',
+    'Xác minh', 'Riêng tư', 'Note ghi chú', 'Link kênh cần note', 'Thông báo', 'Nguồn', 'Link hồ sơ', 'Thời gian kiểm tra'
   ];
   const lines = rows.map((row, i) => {
     const p = row.result?.profile;
     const statusLabel = (STATUS_META[row.status] || STATUS_META.error).label;
     const username = p?.username || row.username || clientExtractKey(row.raw);
+    const fInfo = getMetricInfo(row, 'followers');
+    const lInfo = getMetricInfo(row, 'likes');
+    const vInfo = getMetricInfo(row, 'videos');
+    const fwInfo = getMetricInfo(row, 'following');
+    const vwInfo = getMetricInfo(row, 'recentViews5');
     return [
       i + 1,
       state.activeGroup,
       username,
       p?.nickname || '',
       statusLabel,
-      p ? p.followers : '',
-      p ? p.likes : '',
-      p ? p.videos : '',
-      p ? p.following : '',
-      row.result?.recentViews5 ?? '',
+      fInfo.value ?? '', formatDeltaPlain(fInfo.delta),
+      lInfo.value ?? '', formatDeltaPlain(lInfo.delta),
+      vInfo.value ?? '', formatDeltaPlain(vInfo.delta),
+      fwInfo.value ?? '', formatDeltaPlain(fwInfo.delta),
+      vwInfo.value ?? '', formatDeltaPlain(vwInfo.delta),
       p?.verified ? 'Có' : 'Không',
       p?.private ? 'Có' : 'Không',
       row.note || '',
@@ -920,15 +1486,20 @@ function exportCsv() {
 }
 
 function exportJson() {
-  const rows = getActiveRows().filter((r) => r.status !== 'pending' && r.status !== 'checking');
-  if (rows.length === 0) {
-    toast('Chưa có kết quả để xuất', 'warn');
+  const allGroups = serializeGroups();
+  const totalAll = GROUPS.reduce((sum, g) => sum + (allGroups[g]?.length || 0), 0);
+  if (totalAll === 0) {
+    toast('Chưa có dữ liệu để sao lưu', 'warn');
     return;
   }
+  const rows = getActiveRows().filter((r) => r.status !== 'pending');
   const payload = {
+    version: 3,
     exportedAt: new Date().toISOString(),
     group: state.activeGroup,
     total: rows.length,
+    groups: allGroups,
+    groupMeta: serializeGroupMeta(),
     results: rows.map((row) => ({
       input: row.raw,
       status: row.status,
@@ -936,15 +1507,56 @@ function exportJson() {
       message: row.result?.message || '',
       source: row.result?.source || '',
       checkedAt: row.result?.checkedAt || '',
-      recentViews5: row.result?.recentViews5 ?? null,
+      lastSuccessAt: row.lastSuccessAt || '',
+      recentViews5: getMetricValue(row, 'recentViews5'),
       note: row.note || '',
       links: row.links || '',
       history: Array.isArray(row.history) ? row.history : [],
       profile: row.result?.profile || null
     }))
   };
-  downloadFile(JSON.stringify(payload, null, 2), `tiktok-check-${state.activeGroup.toLowerCase()}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`, 'application/json;charset=utf-8');
-  toast(`Đã xuất JSON ${rows.length} kênh của mục ${state.activeGroup}`);
+  downloadFile(
+    JSON.stringify(payload, null, 2),
+    `tiktok-backup-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`,
+    'application/json;charset=utf-8'
+  );
+  toast(`Đã sao lưu JSON (${totalAll} kênh kèm đầy đủ số liệu & lịch sử +/-)`);
+}
+
+async function importJsonFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    let incomingGroups = null;
+    if (parsed?.groups && typeof parsed.groups === 'object') {
+      incomingGroups = parsed.groups;
+    } else if (Array.isArray(parsed?.results)) {
+      const targetGroup = GROUPS.includes(parsed.group) ? parsed.group : state.activeGroup;
+      incomingGroups = { [targetGroup]: parsed.results };
+    }
+    if (!incomingGroups) {
+      toast('File JSON không đúng định dạng sao lưu', 'error');
+      return;
+    }
+    let totalImported = 0;
+    for (const group of GROUPS) {
+      if (!Array.isArray(incomingGroups[group])) continue;
+      const { rows } = mergeGroupRows(state.groups[group] || [], incomingGroups[group]);
+      state.groups[group] = rows;
+      state.groupMeta[group] = {
+        lastCheckAt: parsed.groupMeta?.[group]?.lastCheckAt || computeGroupLastCheckAt(rows)
+      };
+      totalImported += incomingGroups[group].length;
+    }
+    state.bulkEditorOpen = getActiveRows().length === 0;
+    syncTextareaFromRows();
+    queuePersist(100);
+    renderAll();
+    toast(`Đã khôi phục thành công dữ liệu (${totalImported} kênh) kèm số liệu & lịch sử +/-`);
+  } catch {
+    toast('Không đọc được file sao lưu JSON', 'error');
+  }
 }
 
 function clearActiveGroup() {
@@ -961,6 +1573,8 @@ function clearActiveGroup() {
   const ok = window.confirm(`Xóa toàn bộ danh sách và kết quả đã lưu của mục ${state.activeGroup}?`);
   if (!ok) return;
   state.groups[state.activeGroup] = [];
+  state.groupMeta[state.activeGroup] = { lastCheckAt: '' };
+  state.bulkEditorOpen = true;
   $('accountsInput').value = '';
   state.filter = 'all';
   state.search = '';
@@ -1013,6 +1627,38 @@ function bindEvents() {
   $('btnExportCsv').addEventListener('click', exportCsv);
   $('btnExportJson').addEventListener('click', exportJson);
 
+  $('btnImportJson').addEventListener('click', () => {
+    if (state.running) {
+      toast('Đang kiểm tra, vui lòng chờ xong rồi khôi phục', 'warn');
+      return;
+    }
+    $('importFileInput').value = '';
+    $('importFileInput').click();
+  });
+
+  $('importFileInput').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) importJsonFile(file);
+  });
+
+  $('btnToggleBulk').addEventListener('click', () => {
+    if (getActiveRows().length === 0) return;
+    state.bulkEditorOpen = !state.bulkEditorOpen;
+    if (state.bulkEditorOpen) {
+      syncTextareaFromRows();
+    }
+    renderInputPanelState();
+    if (state.bulkEditorOpen) $('accountsInput').focus();
+  });
+
+  $('btnQuickAdd').addEventListener('click', quickAddChannels);
+  $('quickAddInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      quickAddChannels();
+    }
+  });
+
   $('groupSwitch').addEventListener('click', (e) => {
     const tab = e.target.closest('.group-tab');
     if (!tab) return;
@@ -1035,6 +1681,11 @@ function bindEvents() {
   });
 
   $('resultsBody').addEventListener('click', (e) => {
+    const historyBtn = e.target.closest('.btn-history');
+    if (historyBtn) {
+      openHistoryModal(Number(historyBtn.dataset.rowId));
+      return;
+    }
     const recheckBtn = e.target.closest('.btn-recheck');
     if (recheckBtn) {
       recheckRow(Number(recheckBtn.dataset.rowId));
@@ -1063,15 +1714,46 @@ function bindEvents() {
     }
   });
 
+  $('btnCloseHistory').addEventListener('click', closeHistoryModal);
+  $('historyModal').addEventListener('click', (e) => {
+    if (e.target === $('historyModal')) closeHistoryModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('historyModal').classList.contains('hidden')) {
+      closeHistoryModal();
+    }
+  });
+
   window.addEventListener('beforeunload', flushBeacon);
+  window.addEventListener('pagehide', flushBeacon);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && dataVersion > savedVersion) {
+    if (document.visibilityState === 'hidden') {
       flushBeacon();
     }
   });
 }
 
-async function loadSavedData() {
+function hydrateInstantFromLocal() {
+  const localData = loadLocal();
+  const countFrom = (groups) => GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
+  const localCount = countFrom(localData?.groups);
+  if (localData?.activeGroup && GROUPS.includes(localData.activeGroup)) {
+    state.activeGroup = localData.activeGroup;
+  }
+  if (localCount > 0) {
+    hydrateGroups(localData.groups, localData.groupMeta || null);
+    state.bulkEditorOpen = getActiveRows().length === 0;
+    setSaveStatus('saved', `Đã tải ngay ${localCount} kênh đã lưu`);
+  } else {
+    hydrateGroups({});
+    state.bulkEditorOpen = true;
+    setSaveStatus('saved', 'Nhập ID 1 lần — tự động lưu cố định');
+  }
+  syncTextareaFromRows();
+  renderAll();
+}
+
+async function syncWithServerOnStartup() {
   let serverData = null;
   try {
     const res = await fetch('/api/channels');
@@ -1079,31 +1761,53 @@ async function loadSavedData() {
   } catch {
     serverData = null;
   }
-  const localData = loadLocal();
+
   const countFrom = (groups) => GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
-  const serverCount = countFrom(serverData?.groups);
-  const localCount = countFrom(localData?.groups);
-  if (serverCount > 0) {
-    hydrateGroups(serverData.groups);
-    if (localData?.activeGroup && GROUPS.includes(localData.activeGroup)) {
-      state.activeGroup = localData.activeGroup;
+  const localCountBefore = countFrom(state.groups);
+
+  if (!serverData?.groups) {
+    if (localCountBefore > 0) {
+      setSaveStatus('error', `Đang dùng ${localCountBefore} kênh lưu trên trình duyệt`);
     }
-    dataVersion = 0;
-    savedVersion = 0;
-    setSaveStatus('saved', `Đã tải dữ liệu đã lưu (${serverCount} kênh)`);
-  } else if (localCount > 0) {
-    hydrateGroups(localData.groups);
-    if (localData?.activeGroup && GROUPS.includes(localData.activeGroup)) {
-      state.activeGroup = localData.activeGroup;
-    }
-    setSaveStatus('saved', `Đã khôi phục từ trình duyệt (${localCount} kênh)`);
-    queuePersist(0);
-  } else {
-    hydrateGroups({});
-    setSaveStatus('saved', 'Danh sách sẽ tự động được ghi nhớ');
+    return;
   }
-  syncTextareaFromRows();
-  renderAll();
+
+  let anyLocalChange = false;
+  let anyServerPushNeeded = false;
+
+  for (const group of GROUPS) {
+    const { rows, changedLocal, needsServerPush } = mergeGroupRows(
+      state.groups[group] || [],
+      serverData.groups[group] || []
+    );
+    state.groups[group] = rows;
+    const serverLast = serverData.groupMeta?.[group]?.lastCheckAt || '';
+    const localLast = state.groupMeta[group]?.lastCheckAt || computeGroupLastCheckAt(rows);
+    state.groupMeta[group] = {
+      lastCheckAt: (Date.parse(serverLast) || 0) > (Date.parse(localLast) || 0) ? serverLast : localLast
+    };
+    if (changedLocal) anyLocalChange = true;
+    if (needsServerPush) anyServerPushNeeded = true;
+  }
+
+  const totalCount = countFrom(state.groups);
+  if (anyLocalChange) {
+    if (!userMutatedBeforeSync) {
+      state.bulkEditorOpen = getActiveRows().length === 0;
+    }
+    saveLocal();
+    syncTextareaFromRows();
+    renderAll();
+  }
+
+  if (anyServerPushNeeded && totalCount > 0) {
+    setSaveStatus('saving', 'Đang đồng bộ dữ liệu lên máy chủ...');
+    await persistNow();
+  } else if (totalCount > 0) {
+    setSaveStatus('saved', `Đã đồng bộ ${totalCount} kênh đã lưu`);
+  } else {
+    setSaveStatus('saved', 'Nhập ID 1 lần — tự động lưu cố định');
+  }
 }
 
 async function checkHealth() {
@@ -1118,6 +1822,6 @@ async function checkHealth() {
 }
 
 bindEvents();
-renderAll();
-loadSavedData();
+hydrateInstantFromLocal();
+syncWithServerOnStartup();
 checkHealth();
