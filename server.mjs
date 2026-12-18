@@ -354,6 +354,53 @@ async function checkViaJinaEmbed(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_M
   return first;
 }
 
+async function checkViaJinaProfile(username) {
+  const target = `https://r.jina.ai/https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`;
+  const run = async () => {
+    try {
+      const res = await fetchWithTimeout(
+        target,
+        {
+          headers: {
+            ...browserHeaders({ Accept: 'text/html,application/xhtml+xml,*/*' }),
+            'X-Return-Format': 'html'
+          },
+          redirect: 'follow'
+        },
+        20000
+      );
+      if (res.status === 429) return { blocked: true, reason: 'Nguồn dự phòng đang giới hạn tần suất (429)' };
+      if (!res.ok) return { blocked: true, reason: `Nguồn dự phòng trả về mã ${res.status}` };
+      const html = await res.text();
+      const parsed = parseProfileHtml(html, username);
+      if (parsed?.profile) {
+        const profile = parsed.profile;
+        return {
+          status: profile.private ? 'private' : 'ok',
+          message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+          profile,
+          source: 'jina'
+        };
+      }
+      if (parsed?.statusCode === 10202 || parsed?.statusCode === 10221) {
+        return { notFound: true, reason: 'TikTok báo không tìm thấy kênh' };
+      }
+      return { blocked: true, reason: 'Nguồn dự phòng không đọc được hồ sơ' };
+    } catch (err) {
+      return {
+        blocked: true,
+        reason: err?.name === 'AbortError' ? 'Nguồn dự phòng hết thời gian chờ' : 'Không kết nối được nguồn dự phòng'
+      };
+    }
+  };
+  const first = await scheduleJina(run);
+  if (first?.blocked && /429/.test(first.reason || '')) {
+    await sleep(900);
+    return scheduleJina(run);
+  }
+  return first;
+}
+
 function parseProfileHtml(html, fallbackUsername) {
   const universal = extractScriptJson(html, '__UNIVERSAL_DATA_FOR_REHYDRATION__');
   if (universal) {
@@ -589,8 +636,13 @@ async function checkAccount(rawInput, { force = false, tzOffset } = {}) {
     if (!result || result.blocked || result.notFound) {
       const primaryReason = result?.reason || 'TikTok tạm thời không trả dữ liệu, thử lại sau';
       const jina = await checkViaJinaEmbed(username, tzOffsetMinutes);
-      if (jina && (jina.status || jina.notFound)) {
-        result = jina.status ? jina : { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'jina' };
+      const jinaProfile = jina?.status ? null : await checkViaJinaProfile(username);
+      if (jina && jina.status) {
+        result = jina;
+      } else if (jinaProfile && jinaProfile.status) {
+        result = jinaProfile;
+      } else if (jinaProfile?.notFound) {
+        result = { status: 'not_found', message: 'Kênh không tồn tại', profile: null, source: 'jina' };
       } else {
         const profileResult = await checkViaTikTok(username);
         if (profileResult && !profileResult.blocked && profileResult.status) {
