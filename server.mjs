@@ -110,15 +110,14 @@ function computeTodayVideoStats(videos, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINU
   let selectedDateKey = todayDateKey;
   let matched = parsed.filter((v) => v.dateKey === todayDateKey);
 
-  // 2. If calendar today has 0 videos yet (e.g. just past 00:00 midnight after an evening batch),
-  //    fall back to the most recent posting date within the last 24 hours so views & crowns don't wipe to 0 at midnight!
+  // 2. If calendar today has 0 videos yet (e.g. past midnight or >24h before today's batch is posted),
+  //    fall back to the channel's most recent posting date so views & crowns don't wipe to 0!
   if (matched.length === 0) {
-    const cutoffMs = nowMs - 24 * 60 * 60 * 1000;
-    const recent24h = parsed.filter((v) => v.tsMs >= cutoffMs && v.tsMs <= nowMs + 5 * 60 * 1000);
-    if (recent24h.length > 0) {
-      recent24h.sort((a, b) => b.tsMs - a.tsMs);
-      selectedDateKey = recent24h[0].dateKey;
-      matched = recent24h.filter((v) => v.dateKey === selectedDateKey);
+    const valid = parsed.filter((v) => v.tsMs <= nowMs + 10 * 60 * 1000);
+    if (valid.length > 0) {
+      valid.sort((a, b) => b.tsMs - a.tsMs);
+      selectedDateKey = valid[0].dateKey;
+      matched = valid.filter((v) => v.dateKey === selectedDateKey);
     }
   }
 
@@ -244,7 +243,10 @@ function parseEmbedHtml(html, fallbackUsername, tzOffsetMinutes = DEFAULT_TZ_OFF
   const ui = entry.userInfo || {};
   if (entry.isError || !ui.id) {
     const code = Number(entry.errorCode);
-    if (entry.isError && [10202, 10221, 10222].includes(code)) {
+    if (entry.isError && code === 10222) {
+      return { privateAccount: true, errorCode: code };
+    }
+    if (entry.isError && [10202, 10221, 10223].includes(code)) {
       return { notFound: true, errorCode: code };
     }
     if (Number(entry.errorStatus) === 404) return { notFound: true, errorCode: code };
@@ -287,6 +289,15 @@ function interpretEmbedHtml(html, username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_
       todayCrownCount: parsed.todayCrownCount,
       hasCrown: parsed.hasCrown,
       todayDateKey: parsed.todayDateKey,
+      source: 'tiktok'
+    };
+  }
+  if (parsed?.privateAccount) {
+    return {
+      privateAccount: true,
+      status: 'private',
+      message: 'Kênh để riêng tư',
+      profile: null,
       source: 'tiktok'
     };
   }
@@ -340,6 +351,17 @@ function scheduleJina(task) {
   return next;
 }
 
+function jinaHeaders() {
+  const headers = {
+    ...browserHeaders({ Accept: 'text/html,application/xhtml+xml,*/*' }),
+    'X-Return-Format': 'html'
+  };
+  if (process.env.JINA_API_KEY) {
+    headers.Authorization = `Bearer ${process.env.JINA_API_KEY}`;
+  }
+  return headers;
+}
+
 async function checkViaJinaEmbed(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const target = `https://r.jina.ai/https://www.tiktok.com/embed/@${encodeURIComponent(username)}?lang=en`;
   const run = async () => {
@@ -347,10 +369,7 @@ async function checkViaJinaEmbed(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_M
       const res = await fetchWithTimeout(
         target,
         {
-          headers: {
-            ...browserHeaders({ Accept: 'text/html,application/xhtml+xml,*/*' }),
-            'X-Return-Format': 'html'
-          },
+          headers: jinaHeaders(),
           redirect: 'follow'
         },
         20000
@@ -384,10 +403,7 @@ async function checkViaJinaProfile(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET
       const res = await fetchWithTimeout(
         target,
         {
-          headers: {
-            ...browserHeaders({ Accept: 'text/html,application/xhtml+xml,*/*' }),
-            'X-Return-Format': 'html'
-          },
+          headers: jinaHeaders(),
           redirect: 'follow'
         },
         20000
@@ -447,6 +463,7 @@ function parseProfileHtml(html, fallbackUsername, tzOffsetMinutes = DEFAULT_TZ_O
       const stats = detail.userInfo?.stats || detail.stats;
       const profile = normalizeProfile(user, stats, fallbackUsername);
       if (profile) {
+        if (statusCode === 10222) profile.private = true;
         return { profile, statusCode };
       }
       if (statusCode && statusCode !== 0) {
@@ -497,44 +514,63 @@ function detectPageMessage(html) {
   return null;
 }
 
-async function checkViaTikTok(username) {
+async function checkViaTikTok(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
   const url = `https://www.tiktok.com/@${encodeURIComponent(username)}?lang=en`;
-  try {
-    const res = await fetchWithTimeout(
-      url,
-      { headers: browserHeaders({ Referer: 'https://www.tiktok.com/' }), redirect: 'follow' },
-      REQUEST_TIMEOUT_MS
-    );
-    if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
-    if (res.status === 429) return { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
-    if (!res.ok) return { blocked: true, reason: `TikTok trả về mã ${res.status}` };
-    const html = await res.text();
-    const parsed = parseProfileHtml(html, username);
-    if (parsed?.profile) {
-      const profile = parsed.profile;
-      return {
-        status: profile.private ? 'private' : 'ok',
-        message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
-        profile,
-        source: 'tiktok'
-      };
-    }
-    if (parsed?.statusCode && parsed.statusCode !== 0) {
-      if ([10202, 10221, 10223].includes(parsed.statusCode)) {
-        return { status: 'not_found', message: 'Kênh không tồn tại hoặc đã bị khóa', source: 'tiktok' };
+  const uas = [MOBILE_UA, 'curl/8.7.1'];
+  let lastBlocked = { blocked: true, reason: 'Không đọc được dữ liệu hồ sơ từ TikTok' };
+  for (const ua of uas) {
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        { headers: browserHeaders({ 'User-Agent': ua, Referer: 'https://www.tiktok.com/' }), redirect: 'follow' },
+        REQUEST_TIMEOUT_MS
+      );
+      if (res.status === 404) return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+      if (res.status === 429) {
+        lastBlocked = { blocked: true, reason: 'TikTok giới hạn tần suất (429)' };
+        continue;
       }
-      return {
+      if (!res.ok) {
+        lastBlocked = { blocked: true, reason: `TikTok trả về mã ${res.status}` };
+        continue;
+      }
+      const html = await res.text();
+      const parsed = parseProfileHtml(html, username, tzOffsetMinutes);
+      if (parsed?.profile) {
+        const profile = parsed.profile;
+        return {
+          status: profile.private ? 'private' : 'ok',
+          message: profile.private ? 'Kênh để riêng tư' : 'Kênh hoạt động bình thường',
+          profile,
+          ...(parsed.todayStats || {}),
+          source: 'tiktok'
+        };
+      }
+      if (parsed?.statusCode && parsed.statusCode !== 0) {
+        if (parsed.statusCode === 10222) {
+          return { status: 'private', message: 'Kênh để riêng tư', profile: null, source: 'tiktok' };
+        }
+        if ([10202, 10221, 10223].includes(parsed.statusCode)) {
+          return { status: 'not_found', message: 'Kênh không tồn tại hoặc đã bị khóa', source: 'tiktok' };
+        }
+        lastBlocked = {
+          blocked: true,
+          reason: `TikTok báo mã ${parsed.statusCode}${parsed.statusMessage ? `: ${parsed.statusMessage}` : ''}`
+        };
+        continue;
+      }
+      const msg = detectPageMessage(html);
+      if (msg === 'not_found') return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
+      if (msg === 'banned') return { status: 'banned', message: 'Kênh đã bị khóa / đình chỉ', source: 'tiktok' };
+      lastBlocked = { blocked: true, reason: 'Không đọc được dữ liệu hồ sơ từ TikTok' };
+    } catch (err) {
+      lastBlocked = {
         blocked: true,
-        reason: `TikTok báo mã ${parsed.statusCode}${parsed.statusMessage ? `: ${parsed.statusMessage}` : ''}`
+        reason: err?.name === 'AbortError' ? 'Hết thời gian chờ TikTok' : 'Không kết nối được TikTok'
       };
     }
-    const msg = detectPageMessage(html);
-    if (msg === 'not_found') return { status: 'not_found', message: 'Kênh không tồn tại', source: 'tiktok' };
-    if (msg === 'banned') return { status: 'banned', message: 'Kênh đã bị khóa / đình chỉ', source: 'tiktok' };
-    return { blocked: true, reason: 'Không đọc được dữ liệu hồ sơ từ TikTok' };
-  } catch (err) {
-    return { blocked: true, reason: err?.name === 'AbortError' ? 'Hết thời gian chờ TikTok' : 'Không kết nối được TikTok' };
   }
+  return lastBlocked;
 }
 
 async function checkViaTikwm(username, tzOffsetMinutes = DEFAULT_TZ_OFFSET_MINUTES) {
@@ -655,19 +691,51 @@ async function checkAccount(rawInput, { force = false, tzOffset } = {}) {
 
   const task = (async () => {
     let result = await checkViaTikTokEmbed(username, 0, tzOffsetMinutes);
-    if (result?.notFound) {
-      await sleep(350);
-      const retry = await checkViaTikTokEmbed(username, 1, tzOffsetMinutes);
-      if (retry && retry.status && !retry.blocked && !retry.notFound) {
-        result = retry;
+    if (result?.privateAccount) {
+      // Embed returned 10222 (ErrBizUserSecret) -> account is private.
+      // Enrich with profile stats (nickname, avatar, followers, likes) via mobile profile page.
+      const profileResult = await checkViaTikTok(username, tzOffsetMinutes);
+      if (profileResult?.profile) {
+        result = {
+          ...profileResult,
+          status: 'private',
+          message: 'Kênh để riêng tư',
+          profile: { ...profileResult.profile, private: true }
+        };
+      } else {
+        const jinaProfile = await checkViaJinaProfile(username, tzOffsetMinutes);
+        if (jinaProfile?.profile) {
+          result = {
+            ...jinaProfile,
+            status: 'private',
+            message: 'Kênh để riêng tư',
+            profile: { ...jinaProfile.profile, private: true }
+          };
+        }
       }
-    }
-    if (result?.blocked) {
+    } else if (result?.notFound) {
+      await sleep(250);
+      const retry = await checkViaTikTokEmbed(username, 1, tzOffsetMinutes);
+      if (retry && retry.status && !retry.blocked && !retry.notFound && !retry.privateAccount) {
+        result = retry;
+      } else if (retry?.privateAccount) {
+        const profileResult = await checkViaTikTok(username, tzOffsetMinutes);
+        result = profileResult?.profile
+          ? { ...profileResult, status: 'private', message: 'Kênh để riêng tư', profile: { ...profileResult.profile, private: true } }
+          : retry;
+      }
+    } else if (result?.blocked) {
       for (let attempt = 1; attempt <= 2 && result?.blocked; attempt++) {
-        await sleep(attempt * 450);
+        await sleep(attempt * 400);
         const retry = await checkViaTikTokEmbed(username, attempt, tzOffsetMinutes);
-        if (retry && retry.status && !retry.blocked && !retry.notFound) {
+        if (retry && retry.status && !retry.blocked && !retry.notFound && !retry.privateAccount) {
           result = retry;
+        } else if (retry?.privateAccount) {
+          const profileResult = await checkViaTikTok(username, tzOffsetMinutes);
+          result = profileResult?.profile
+            ? { ...profileResult, status: 'private', message: 'Kênh để riêng tư', profile: { ...profileResult.profile, private: true } }
+            : retry;
+          break;
         } else if (retry?.notFound) {
           result = retry;
           break;
@@ -677,20 +745,22 @@ async function checkAccount(rawInput, { force = false, tzOffset } = {}) {
     if (!result || result.blocked || result.notFound) {
       const embedSaidNotFound = Boolean(result?.notFound);
       const primaryReason = result?.reason || 'TikTok tạm thời không trả dữ liệu, thử lại sau';
-      const jina = await checkViaJinaEmbed(username, tzOffsetMinutes);
-      const jinaProfile = jina?.status ? null : await checkViaJinaProfile(username, tzOffsetMinutes);
-      if (jina && jina.status) {
-        result = jina;
-      } else if (jinaProfile && jinaProfile.status) {
-        result = jinaProfile;
-      } else if (jinaProfile?.banned) {
-        result = { status: 'banned', message: jinaProfile.reason || 'Kênh đã bị khóa / đình chỉ', profile: null, source: 'jina' };
-      } else if (jinaProfile?.notFound || (embedSaidNotFound && jina?.notFound)) {
-        result = { status: 'not_found', message: jinaProfile?.reason || 'Kênh không tồn tại hoặc đã bị khóa', profile: null, source: 'jina' };
+      const profileResult = await checkViaTikTok(username, tzOffsetMinutes);
+      if (profileResult && !profileResult.blocked && profileResult.status) {
+        result = profileResult;
       } else {
-        const profileResult = await checkViaTikTok(username);
-        if (profileResult && !profileResult.blocked && profileResult.status) {
-          result = profileResult;
+        const jina = await checkViaJinaEmbed(username, tzOffsetMinutes);
+        const jinaProfile = jina?.status && !jina?.privateAccount ? null : await checkViaJinaProfile(username, tzOffsetMinutes);
+        if (jina && jina.status && !jina.privateAccount) {
+          result = jina;
+        } else if (jinaProfile && jinaProfile.status) {
+          result = jinaProfile;
+        } else if (jina?.privateAccount) {
+          result = jina;
+        } else if (jinaProfile?.banned) {
+          result = { status: 'banned', message: jinaProfile.reason || 'Kênh đã bị khóa / đình chỉ', profile: null, source: 'jina' };
+        } else if (jinaProfile?.notFound || (embedSaidNotFound && jina?.notFound)) {
+          result = { status: 'not_found', message: jinaProfile?.reason || 'Kênh không tồn tại hoặc đã bị khóa', profile: null, source: 'jina' };
         } else {
           const oembed = await checkViaOEmbed(username);
           if (oembed && oembed.status === 'ok') {
@@ -985,13 +1055,17 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/diag-jina' && req.method === 'GET') {
       const username = (url.searchParams.get('username') || 'noelishevaoctavus').replace(/^@+/, '').trim();
-      const embed = await checkViaJinaEmbed(username);
-      const profile = await checkViaJinaProfile(username);
-      return sendJson(res, 200, { username, embed, profile });
+      const [directEmbed, directProfile, embed, profile] = await Promise.all([
+        checkViaTikTokEmbed(username),
+        checkViaTikTok(username),
+        checkViaJinaEmbed(username),
+        checkViaJinaProfile(username)
+      ]);
+      return sendJson(res, 200, { username, directEmbed, directProfile, embed, profile });
     }
 
     if (pathname === '/api/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS, build: '2026-12-19-v5' });
+      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS, build: '2026-12-20-v6' });
     }
 
     if (pathname === '/api/channels' && req.method === 'GET') {

@@ -28,7 +28,7 @@ const SOURCE_LABEL = {
 };
 
 const CROWN_VIEW_THRESHOLD = 1000;
-const METRIC_KEYS = ['followers', 'likes', 'following', 'todayViews'];
+const METRIC_KEYS = ['followers', 'likes', 'todayViews'];
 
 function crownSvg(size = 14) {
   return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true"><path d="M3 18h18v2H3v-2zm0-2L1.5 7l5.5 4 5-7 5 7 5.5-4L21 16H3z"/></svg>`;
@@ -1249,7 +1249,6 @@ function renderTable() {
           <td>${statusBadgeHtml(row)}</td>
           ${metricCellHtml(row, 'followers', 'Followers')}
           ${metricCellHtml(row, 'likes', 'Likes')}
-          ${metricCellHtml(row, 'following', 'Following')}
           ${metricCellHtml(row, 'todayViews', 'Tổng view video trong ngày')}
           ${noteInputCellHtml(row)}
           ${linksInputCellHtml(row)}
@@ -1317,7 +1316,6 @@ function openHistoryModal(rowId) {
           <td><strong>#${i + 1}</strong><div class="status-sub">${escapeHtml(formatDateTime(curr.checkedAt) || '—')}</div></td>
           ${cell('followers')}
           ${cell('likes')}
-          ${cell('following')}
           ${cell('todayViews')}
         </tr>
       `);
@@ -1329,7 +1327,6 @@ function openHistoryModal(rowId) {
             <th>Lần check</th>
             <th class="num">Followers</th>
             <th class="num">Likes</th>
-            <th class="num">Following</th>
             <th class="num">View trong ngày</th>
           </tr>
         </thead>
@@ -1638,7 +1635,6 @@ function exportCsv() {
     'STT', 'Nhóm', 'Username', 'Nickname', 'Trạng thái',
     'Followers', '+/- Followers',
     'Likes', '+/- Likes',
-    'Following', '+/- Following',
     'Tổng view video trong ngày', '+/- View trong ngày', 'Số video trong ngày', 'Vương miện (>1K view)',
     'Xác minh', 'Riêng tư', 'Note ghi chú', 'Link kênh cần note', 'Thông báo', 'Nguồn', 'Link hồ sơ', 'Thời gian kiểm tra'
   ];
@@ -1648,7 +1644,6 @@ function exportCsv() {
     const username = p?.username || row.username || clientExtractKey(row.raw);
     const fInfo = getMetricInfo(row, 'followers');
     const lInfo = getMetricInfo(row, 'likes');
-    const fwInfo = getMetricInfo(row, 'following');
     const vwInfo = getMetricInfo(row, 'todayViews');
     const crown = getRowCrownInfo(row);
     return [
@@ -1659,7 +1654,6 @@ function exportCsv() {
       statusLabel,
       fInfo.value ?? '', formatDeltaPlain(fInfo.delta),
       lInfo.value ?? '', formatDeltaPlain(lInfo.delta),
-      fwInfo.value ?? '', formatDeltaPlain(fwInfo.delta),
       vwInfo.value ?? '', formatDeltaPlain(vwInfo.delta),
       crown.todayVideoCount ?? '',
       crown.hasCrown ? 'Có 👑' : 'Không',

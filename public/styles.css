@@ -736,7 +736,7 @@ code {
 .results-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 1360px;
+  min-width: 1240px;
 }
 
 .note-input-cell {
@@ -1457,7 +1457,7 @@ code {
 .history-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 620px;
+  min-width: 520px;
 }
 
 .history-table th {
