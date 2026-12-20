@@ -38,10 +38,13 @@ Mở `http://localhost:3000`.
 - `POST /api/check` với body `{ "username": "..." }`
 - `POST /api/check-batch` với body `{ "accounts": ["..."], "concurrency": 5 }` (tối đa 50 tài khoản)
 
-## Lưu trữ dữ liệu
+## Lưu trữ dữ liệu & Đồng bộ toàn bộ thiết bị
 
-- Mặc định dữ liệu lưu tại `data/channels.json` (đổi thư mục bằng biến môi trường `DATA_DIR`).
-- Nếu deploy Render dùng ổ đĩa tạm (free plan), dữ liệu máy chủ có thể reset khi deploy lại; trình duyệt vẫn tự khôi phục từ `localStorage` và đồng bộ lại lên server. Muốn giữ dữ liệu máy chủ lâu dài trên Render, gắn Persistent Disk và đặt `DATA_DIR` trỏ vào thư mục mount.
+- **Đồng bộ đa thiết bị tự động**: Mọi thiết bị (máy tính, điện thoại, trình duyệt khác) khi mở trang web sẽ tự tải danh sách kênh, số liệu gần nhất, biến động (+/-), lịch sử 200 lần kiểm tra, note và link đã lưu mà **không cần quét lại**. Máy chủ tự động gộp lịch sử & số liệu theo thời gian mới nhất (không bị thiết bị cũ ghi đè), và tự đồng bộ lại mỗi 30 giây / khi quay lại tab / khi bấm nút **Đồng bộ**.
+- **Lưu vĩnh viễn trên Render Free (khuyên dùng — miễn phí trọn đời)**: Vì Render Free dùng ổ đĩa tạm (sẽ bị reset khi ngủ sau 15 phút hoặc deploy lại), chỉ cần gắn **1 biến môi trường duy nhất** trên Render:
+  - `GITHUB_TOKEN`: GitHub Personal Access Token (chỉ cần quyền `gist`). Server sẽ tự động tạo 1 Secret Gist riêng tư (`check-view-channels.json`) và lưu toàn bộ dữ liệu + lịch sử lên đó vĩnh viễn (tùy chọn gắn thêm `GIST_ID` nếu muốn chỉ định sẵn Gist).
+  - Hoặc dùng Upstash Redis REST (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`), hoặc JSONBin (`JSONBIN_API_KEY` + `JSONBIN_BIN_ID`).
+- Nếu chạy local hoặc gắn Persistent Disk (`DATA_DIR`), dữ liệu tự lưu tại `data/channels.json`.
 
 ## Triển khai
 

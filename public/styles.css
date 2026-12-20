@@ -1314,9 +1314,16 @@ code {
   color: rgba(220, 252, 231, 0.86);
 }
 
-.save-status {
+.sync-controls {
   margin-left: auto;
   align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.save-status {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1344,9 +1351,44 @@ code {
   animation: pulse 1s ease-in-out infinite;
 }
 
+.save-status.warn .dot {
+  background: var(--amber);
+  box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.16);
+}
+
 .save-status.error .dot {
   background: var(--red);
   box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.15);
+}
+
+.sync-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--green-800);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, transform 0.12s;
+}
+
+.sync-btn:hover:not(:disabled) {
+  background: var(--green-50);
+  border-color: var(--green-400);
+}
+
+.sync-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sync-btn.spinning svg {
+  animation: spin 0.75s linear infinite;
 }
 
 .group-name-tag {
@@ -1520,9 +1562,14 @@ code {
     flex: 1 1 140px;
   }
 
-  .save-status {
+  .sync-controls {
     margin-left: 0;
     width: 100%;
+    justify-content: center;
+  }
+
+  .save-status {
+    flex: 1;
     justify-content: center;
   }
 

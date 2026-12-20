@@ -9,6 +9,7 @@ const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : pat
 const DATA_FILE = path.join(DATA_DIR, 'channels.json');
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ACCOUNTS = 50;
+const MAX_HISTORY = 200;
 const SAVED_GROUPS = ['BKT', 'Mexico'];
 const VALID_STATUSES = new Set(['pending', 'checking', 'ok', 'private', 'not_found', 'banned', 'invalid', 'error']);
 const USERNAME_RE = /^[a-zA-Z0-9._]{1,24}$/;
@@ -22,9 +23,32 @@ const DEFAULT_TZ_OFFSET_MINUTES = Number.isFinite(Number(process.env.TZ_OFFSET_M
   ? Number(process.env.TZ_OFFSET_MINUTES)
   : -420; // UTC+7 (Asia/Ho_Chi_Minh)
 const CROWN_VIEW_THRESHOLD = 1000;
+const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+const GIST_ID_ENV = (process.env.GIST_ID || process.env.GITHUB_GIST_ID || '').trim();
+const GIST_FILENAME = 'check-view-channels.json';
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+const UPSTASH_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+const UPSTASH_KEY = (process.env.UPSTASH_REDIS_KEY || 'check-view:channels:v1').trim();
+const JSONBIN_API_KEY = (process.env.JSONBIN_API_KEY || '').trim();
+const JSONBIN_BIN_ID = (process.env.JSONBIN_BIN_ID || '').trim();
+const IS_RENDER = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID);
 const resultCache = new Map();
 const inflight = new Map();
 let writeQueue = Promise.resolve();
+let cloudWriteQueue = Promise.resolve();
+let cloudFlushTimer = null;
+let resolvedGistId = GIST_ID_ENV;
+let lastCloudSyncAt = null;
+let lastCloudError = null;
+let lastCloudReadAt = 0;
+let storeLoadPromise = null;
+const memoryStore = {
+  loaded: false,
+  revision: 0,
+  updatedAt: null,
+  groups: { BKT: [], Mexico: [] },
+  groupMeta: { BKT: { lastCheckAt: '' }, Mexico: { lastCheckAt: '' } }
+};
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -867,8 +891,10 @@ function sanitizeSavedRow(item) {
   if (!raw) return null;
   const note = String(item.note || '').slice(0, 2000);
   const links = String(item.links || '').slice(0, 8000);
+  const noteUpdatedAt = String(item.noteUpdatedAt || '').slice(0, 40);
+  const linksUpdatedAt = String(item.linksUpdatedAt || '').slice(0, 40);
   const history = Array.isArray(item.history)
-    ? item.history.map(sanitizeHistorySnapshot).filter(Boolean).slice(-100)
+    ? item.history.map(sanitizeHistorySnapshot).filter(Boolean).slice(-MAX_HISTORY)
     : [];
   let status = VALID_STATUSES.has(item.status) ? item.status : 'pending';
   if (status === 'checking') status = 'pending';
@@ -923,7 +949,9 @@ function sanitizeSavedRow(item) {
     result,
     lastSuccessAt,
     note,
+    noteUpdatedAt,
     links,
+    linksUpdatedAt,
     history
   };
 }
@@ -939,6 +967,15 @@ function sanitizeGroupMeta(input) {
   return meta;
 }
 
+function rowStorageKey(row) {
+  if (!row) return '';
+  const u = String(row.username || '').trim().toLowerCase();
+  if (u) return u;
+  const extracted = extractUsername(row.raw);
+  if (typeof extracted === 'string' && extracted) return extracted;
+  return String(row.raw || '').trim().toLowerCase();
+}
+
 function sanitizeSavedGroups(input) {
   const groups = {};
   for (const group of SAVED_GROUPS) {
@@ -948,8 +985,8 @@ function sanitizeSavedGroups(input) {
     for (const item of list) {
       const row = sanitizeSavedRow(item);
       if (!row) continue;
-      const key = row.username.toLowerCase() || row.raw.toLowerCase();
-      if (seen.has(key)) continue;
+      const key = rowStorageKey(row);
+      if (!key || seen.has(key)) continue;
       seen.add(key);
       rows.push(row);
       if (rows.length >= MAX_ACCOUNTS) break;
@@ -959,36 +996,535 @@ function sanitizeSavedGroups(input) {
   return groups;
 }
 
-async function readSavedChannels() {
+function countTotalSavedRows(groups) {
+  return SAVED_GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
+}
+
+function getStorageMode() {
+  if (GITHUB_TOKEN) return 'gist';
+  if (UPSTASH_URL && UPSTASH_TOKEN) return 'upstash';
+  if (JSONBIN_API_KEY && JSONBIN_BIN_ID) return 'jsonbin';
+  if (process.env.DATA_DIR) return 'disk';
+  if (IS_RENDER) return 'ephemeral';
+  return 'disk';
+}
+
+function getStorageInfo() {
+  const mode = getStorageMode();
+  const labels = {
+    gist: 'Cloud (GitHub Gist)',
+    upstash: 'Cloud (Upstash Redis)',
+    jsonbin: 'Cloud (JSONBin)',
+    disk: process.env.DATA_DIR ? 'Ổ đĩa bền vững' : 'Ổ đĩa cục bộ',
+    ephemeral: 'Bộ nhớ tạm Render'
+  };
+  return {
+    mode,
+    persistent: mode !== 'ephemeral',
+    cloud: mode === 'gist' || mode === 'upstash' || mode === 'jsonbin',
+    label: labels[mode] || 'Ổ đĩa cục bộ',
+    lastCloudSyncAt,
+    lastCloudError
+  };
+}
+
+function dedupeAndSortServerHistory(list) {
+  const seen = new Set();
+  const clean = [];
+  for (const item of list) {
+    const snap = sanitizeHistorySnapshot(item);
+    if (!snap) continue;
+    const sig = `${snap.checkedAt}|${snap.followers}|${snap.likes}|${snap.todayViews}|${snap.todayVideoCount}|${snap.hasCrown ? 1 : 0}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    clean.push(snap);
+  }
+  clean.sort((a, b) => (Date.parse(a.checkedAt || '') || 0) - (Date.parse(b.checkedAt || '') || 0));
+  return clean.slice(-MAX_HISTORY);
+}
+
+function serverRowTimestamp(row) {
+  return Math.max(
+    Date.parse(row?.result?.checkedAt || '') || 0,
+    Date.parse(row?.lastSuccessAt || '') || 0,
+    row?.history?.length ? Date.parse(row.history[row.history.length - 1].checkedAt || '') || 0 : 0
+  );
+}
+
+function pickMergedText(existingVal, existingAt, incomingVal, incomingAt, isFreshBase) {
+  const tExist = Date.parse(existingAt || '') || 0;
+  const tIn = Date.parse(incomingAt || '') || 0;
+  if (tIn > tExist) return { value: incomingVal, updatedAt: incomingAt };
+  if (tExist > tIn) return { value: existingVal, updatedAt: existingAt };
+  if (isFreshBase) return { value: incomingVal, updatedAt: incomingAt || existingAt };
+  if (incomingVal && !existingVal) return { value: incomingVal, updatedAt: incomingAt };
+  return { value: existingVal || incomingVal, updatedAt: existingAt || incomingAt };
+}
+
+function mergeServerRows(existingRow, incomingRow, { isFreshBase = true } = {}) {
+  const tExist = serverRowTimestamp(existingRow);
+  const tIn = serverRowTimestamp(incomingRow);
+  const newer = tIn >= tExist ? incomingRow : existingRow;
+  const older = newer === incomingRow ? existingRow : incomingRow;
+
+  const mergedHistory = dedupeAndSortServerHistory([
+    ...(Array.isArray(older.history) ? older.history : []),
+    ...(Array.isArray(newer.history) ? newer.history : [])
+  ]);
+
+  let mergedResult = newer.result;
+  if (!mergedResult && older.result) {
+    mergedResult = older.result;
+  } else if (mergedResult && older.result && !mergedResult.profile && older.result.profile) {
+    const keepOlderToday = mergedResult.todayViews === null || mergedResult.todayViews === undefined;
+    mergedResult = {
+      ...mergedResult,
+      profile: older.result.profile,
+      todayViews: keepOlderToday ? (older.result.todayViews ?? null) : mergedResult.todayViews,
+      todayVideoCount: keepOlderToday ? (older.result.todayVideoCount ?? null) : mergedResult.todayVideoCount,
+      todayMaxVideoViews: keepOlderToday ? (older.result.todayMaxVideoViews ?? null) : mergedResult.todayMaxVideoViews,
+      todayCrownCount: keepOlderToday ? (older.result.todayCrownCount ?? 0) : mergedResult.todayCrownCount,
+      hasCrown: keepOlderToday ? Boolean(older.result.hasCrown) : Boolean(mergedResult.hasCrown),
+      todayDateKey: keepOlderToday ? (older.result.todayDateKey || '') : (mergedResult.todayDateKey || '')
+    };
+  }
+
+  const lastSuccessAt =
+    (Date.parse(newer.lastSuccessAt || '') || 0) >= (Date.parse(older.lastSuccessAt || '') || 0)
+      ? newer.lastSuccessAt || older.lastSuccessAt || ''
+      : older.lastSuccessAt || newer.lastSuccessAt || '';
+
+  const notePicked = pickMergedText(
+    existingRow.note || '',
+    existingRow.noteUpdatedAt || '',
+    incomingRow.note || '',
+    incomingRow.noteUpdatedAt || '',
+    isFreshBase
+  );
+  const linksPicked = pickMergedText(
+    existingRow.links || '',
+    existingRow.linksUpdatedAt || '',
+    incomingRow.links || '',
+    incomingRow.linksUpdatedAt || '',
+    isFreshBase
+  );
+
+  return {
+    raw: incomingRow.raw || existingRow.raw,
+    username: newer.username || older.username || '',
+    status: newer.status !== 'pending' ? newer.status : older.status,
+    result: mergedResult,
+    lastSuccessAt,
+    note: notePicked.value,
+    noteUpdatedAt: notePicked.updatedAt,
+    links: linksPicked.value,
+    linksUpdatedAt: linksPicked.updatedAt,
+    history: mergedHistory
+  };
+}
+
+function mergeStates(currentState, incomingGroups, incomingMeta, options = {}) {
+  const cleanIncomingGroups = sanitizeSavedGroups(incomingGroups);
+  const cleanIncomingMeta = sanitizeGroupMeta(incomingMeta);
+  const baseRevision = Number.isFinite(Number(options.baseRevision)) ? Number(options.baseRevision) : -1;
+  const isFreshBase = baseRevision >= (currentState.revision || 0);
+  const allowDelete = Boolean(options.allowDelete);
+  const clearedSet = new Set(Array.isArray(options.clearedGroups) ? options.clearedGroups : []);
+  const deletedByGroup = options.deletedKeys && typeof options.deletedKeys === 'object' ? options.deletedKeys : {};
+
+  const mergedGroups = {};
+  const mergedMeta = {};
+
+  for (const group of SAVED_GROUPS) {
+    const existingRows = Array.isArray(currentState.groups?.[group]) ? currentState.groups[group] : [];
+    const incomingRows = Array.isArray(cleanIncomingGroups[group]) ? cleanIncomingGroups[group] : [];
+    const deletedSet = new Set(
+      (Array.isArray(deletedByGroup[group]) ? deletedByGroup[group] : [])
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    if (clearedSet.has(group) && incomingRows.length === 0) {
+      mergedGroups[group] = [];
+      mergedMeta[group] = { lastCheckAt: '' };
+      continue;
+    }
+
+    const existingMap = new Map();
+    for (const er of existingRows) {
+      const k = rowStorageKey(er);
+      if (k && !existingMap.has(k)) existingMap.set(k, er);
+    }
+
+    const resultRows = [];
+    const seen = new Set();
+
+    for (const ir of incomingRows) {
+      const k = rowStorageKey(ir);
+      if (!k || seen.has(k) || deletedSet.has(k)) continue;
+      seen.add(k);
+      const er = existingMap.get(k);
+      resultRows.push(er ? mergeServerRows(er, ir, { isFreshBase }) : ir);
+      if (resultRows.length >= MAX_ACCOUNTS) break;
+    }
+
+    // Preserve server-only channels when a stale device syncs without explicit deletion
+    if (!(allowDelete && isFreshBase) && !clearedSet.has(group)) {
+      for (const er of existingRows) {
+        if (resultRows.length >= MAX_ACCOUNTS) break;
+        const k = rowStorageKey(er);
+        if (!k || seen.has(k) || deletedSet.has(k)) continue;
+        seen.add(k);
+        resultRows.push(er);
+      }
+    }
+
+    mergedGroups[group] = resultRows;
+    const existLast = currentState.groupMeta?.[group]?.lastCheckAt || '';
+    const inLast = cleanIncomingMeta[group]?.lastCheckAt || '';
+    mergedMeta[group] = {
+      lastCheckAt: (Date.parse(inLast) || 0) >= (Date.parse(existLast) || 0) ? inLast || existLast : existLast
+    };
+  }
+
+  return { groups: mergedGroups, groupMeta: mergedMeta };
+}
+
+function githubApiHeaders() {
+  return {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'check-view-tiktok-checker',
+    'Content-Type': 'application/json'
+  };
+}
+
+async function resolveGistId(createIfMissing = false, initialPayload = null) {
+  if (resolvedGistId) return resolvedGistId;
+  if (!GITHUB_TOKEN) return '';
+  try {
+    const res = await fetchWithTimeout('https://api.github.com/gists?per_page=100', { headers: githubApiHeaders() }, 15000);
+    if (res.ok) {
+      const list = await res.json();
+      if (Array.isArray(list)) {
+        const found = list.find((g) => g?.files && Object.prototype.hasOwnProperty.call(g.files, GIST_FILENAME));
+        if (found?.id) {
+          resolvedGistId = found.id;
+          return resolvedGistId;
+        }
+      }
+    }
+  } catch (err) {
+    lastCloudError = `Gist lookup: ${err?.message || err}`;
+  }
+  if (!createIfMissing) return '';
+  const content = JSON.stringify(
+    initialPayload || { revision: 0, updatedAt: new Date().toISOString(), groups: { BKT: [], Mexico: [] }, groupMeta: sanitizeGroupMeta({}) },
+    null,
+    2
+  );
+  const createRes = await fetchWithTimeout(
+    'https://api.github.com/gists',
+    {
+      method: 'POST',
+      headers: githubApiHeaders(),
+      body: JSON.stringify({
+        description: 'CHECK-VIEW Persistent Channel Data & History (auto-managed)',
+        public: false,
+        files: { [GIST_FILENAME]: { content } }
+      })
+    },
+    15000
+  );
+  if (!createRes.ok) {
+    throw new Error(`GitHub Gist create failed (${createRes.status})`);
+  }
+  const created = await createRes.json();
+  if (created?.id) {
+    resolvedGistId = created.id;
+    console.log(`[storage] Auto-created secret GitHub Gist: ${resolvedGistId}`);
+    return resolvedGistId;
+  }
+  return '';
+}
+
+async function readFromCloud() {
+  const mode = getStorageMode();
+  if (mode === 'gist') {
+    const id = await resolveGistId(false);
+    if (!id) return null;
+    const res = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(id)}`, { headers: githubApiHeaders() }, 15000);
+    if (!res.ok) throw new Error(`GitHub Gist read failed (${res.status})`);
+    const gist = await res.json();
+    const file = gist?.files?.[GIST_FILENAME] || Object.values(gist?.files || {})[0];
+    if (!file) return null;
+    let raw = file.content || '';
+    if (file.truncated && file.raw_url) {
+      const rawRes = await fetchWithTimeout(file.raw_url, { headers: githubApiHeaders() }, 15000);
+      if (rawRes.ok) raw = await rawRes.text();
+    }
+    if (!raw.trim()) return null;
+    lastCloudReadAt = Date.now();
+    lastCloudError = null;
+    return JSON.parse(raw);
+  }
+  if (mode === 'upstash') {
+    const res = await fetchWithTimeout(
+      `${UPSTASH_URL}/get/${encodeURIComponent(UPSTASH_KEY)}`,
+      { headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` } },
+      12000
+    );
+    if (!res.ok) throw new Error(`Upstash read failed (${res.status})`);
+    const json = await res.json();
+    lastCloudReadAt = Date.now();
+    lastCloudError = null;
+    if (!json?.result) return null;
+    return typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
+  }
+  if (mode === 'jsonbin') {
+    const res = await fetchWithTimeout(
+      `https://api.jsonbin.io/v3/b/${encodeURIComponent(JSONBIN_BIN_ID)}/latest`,
+      { headers: { 'X-Master-Key': JSONBIN_API_KEY, 'X-Access-Key': JSONBIN_API_KEY } },
+      12000
+    );
+    if (!res.ok) throw new Error(`JSONBin read failed (${res.status})`);
+    const json = await res.json();
+    lastCloudReadAt = Date.now();
+    lastCloudError = null;
+    return json?.record || null;
+  }
+  return null;
+}
+
+async function writeToCloud(payload) {
+  const mode = getStorageMode();
+  if (mode !== 'gist' && mode !== 'upstash' && mode !== 'jsonbin') return false;
+  const serialized = JSON.stringify(payload);
+  if (mode === 'gist') {
+    const id = await resolveGistId(true, payload);
+    if (!id) throw new Error('Không tạo được GitHub Gist');
+    const res = await fetchWithTimeout(
+      `https://api.github.com/gists/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: githubApiHeaders(),
+        body: JSON.stringify({
+          files: { [GIST_FILENAME]: { content: JSON.stringify(payload, null, 2) } }
+        })
+      },
+      18000
+    );
+    if (!res.ok) throw new Error(`GitHub Gist write failed (${res.status})`);
+    lastCloudSyncAt = new Date().toISOString();
+    lastCloudError = null;
+    return true;
+  }
+  if (mode === 'upstash') {
+    const res = await fetchWithTimeout(
+      `${UPSTASH_URL}/set/${encodeURIComponent(UPSTASH_KEY)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}`, 'Content-Type': 'text/plain; charset=utf-8' },
+        body: serialized
+      },
+      15000
+    );
+    if (!res.ok) throw new Error(`Upstash write failed (${res.status})`);
+    lastCloudSyncAt = new Date().toISOString();
+    lastCloudError = null;
+    return true;
+  }
+  if (mode === 'jsonbin') {
+    const res = await fetchWithTimeout(
+      `https://api.jsonbin.io/v3/b/${encodeURIComponent(JSONBIN_BIN_ID)}`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Master-Key': JSONBIN_API_KEY,
+          'X-Access-Key': JSONBIN_API_KEY
+        },
+        body: serialized
+      },
+      15000
+    );
+    if (!res.ok) throw new Error(`JSONBin write failed (${res.status})`);
+    lastCloudSyncAt = new Date().toISOString();
+    lastCloudError = null;
+    return true;
+  }
+  return false;
+}
+
+async function readLocalDiskChannels() {
   try {
     const raw = await readFile(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      groups: sanitizeSavedGroups(parsed?.groups || {}),
-      groupMeta: sanitizeGroupMeta(parsed?.groupMeta || {}),
-      updatedAt: parsed?.updatedAt || null
-    };
+    return JSON.parse(raw);
   } catch {
-    return {
-      groups: { BKT: [], Mexico: [] },
-      groupMeta: sanitizeGroupMeta({}),
-      updatedAt: null
-    };
+    return null;
   }
 }
 
-async function writeSavedChannels(inputGroups, inputGroupMeta = {}) {
-  const groups = sanitizeSavedGroups(inputGroups);
-  const groupMeta = sanitizeGroupMeta(inputGroupMeta);
-  const updatedAt = new Date().toISOString();
+async function writeLocalDiskChannels(payload) {
   writeQueue = writeQueue.catch(() => {}).then(async () => {
     await mkdir(DATA_DIR, { recursive: true });
     const tmpFile = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmpFile, JSON.stringify({ updatedAt, groups, groupMeta }, null, 2), 'utf8');
+    await writeFile(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
     await rename(tmpFile, DATA_FILE);
   });
   await writeQueue;
-  return { groups, groupMeta, updatedAt };
+}
+
+function scheduleCloudWrite(immediate = false) {
+  const mode = getStorageMode();
+  if (mode !== 'gist' && mode !== 'upstash' && mode !== 'jsonbin') return Promise.resolve(false);
+  const runWrite = () => {
+    const payload = {
+      revision: memoryStore.revision,
+      updatedAt: memoryStore.updatedAt,
+      groups: memoryStore.groups,
+      groupMeta: memoryStore.groupMeta
+    };
+    cloudWriteQueue = cloudWriteQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          return await writeToCloud(payload);
+        } catch (err) {
+          lastCloudError = err?.message || 'Lỗi ghi Cloud';
+          console.error('[cloud-write-error]', lastCloudError);
+          return false;
+        }
+      });
+    return cloudWriteQueue;
+  };
+  if (immediate) {
+    if (cloudFlushTimer) {
+      clearTimeout(cloudFlushTimer);
+      cloudFlushTimer = null;
+    }
+    return runWrite();
+  }
+  if (cloudFlushTimer) clearTimeout(cloudFlushTimer);
+  cloudFlushTimer = setTimeout(() => {
+    cloudFlushTimer = null;
+    void runWrite();
+  }, 1800);
+  return Promise.resolve(true);
+}
+
+async function ensureStoreLoaded(forceCloudRefresh = false) {
+  if (memoryStore.loaded && !forceCloudRefresh) return memoryStore;
+  if (storeLoadPromise && !forceCloudRefresh) return storeLoadPromise;
+
+  const loader = (async () => {
+    const localRaw = await readLocalDiskChannels();
+    let cloudRaw = null;
+    const mode = getStorageMode();
+    if ((mode === 'gist' || mode === 'upstash' || mode === 'jsonbin') && (!memoryStore.loaded || Date.now() - lastCloudReadAt > 3000)) {
+      try {
+        cloudRaw = await readFromCloud();
+      } catch (err) {
+        lastCloudError = err?.message || 'Lỗi đọc Cloud';
+        console.error('[cloud-read-error]', lastCloudError);
+      }
+    }
+
+    const baseState = memoryStore.loaded
+      ? memoryStore
+      : { revision: 0, updatedAt: null, groups: { BKT: [], Mexico: [] }, groupMeta: sanitizeGroupMeta({}) };
+
+    let nextGroups = baseState.groups;
+    let nextMeta = baseState.groupMeta;
+    let nextRevision = baseState.revision || 0;
+    let nextUpdatedAt = baseState.updatedAt;
+
+    if (localRaw?.groups && !memoryStore.loaded) {
+      const m = mergeStates({ revision: nextRevision, groups: nextGroups, groupMeta: nextMeta }, localRaw.groups, localRaw.groupMeta || {}, { baseRevision: -1 });
+      nextGroups = m.groups;
+      nextMeta = m.groupMeta;
+      nextRevision = Math.max(nextRevision, Number(localRaw.revision) || (countTotalSavedRows(nextGroups) > 0 ? 1 : 0));
+      nextUpdatedAt = localRaw.updatedAt || nextUpdatedAt;
+    }
+
+    if (cloudRaw?.groups) {
+      const cloudRev = Number(cloudRaw.revision) || (countTotalSavedRows(cloudRaw.groups) > 0 ? 1 : 0);
+      const m = mergeStates({ revision: nextRevision, groups: nextGroups, groupMeta: nextMeta }, cloudRaw.groups, cloudRaw.groupMeta || {}, { baseRevision: cloudRev >= nextRevision ? nextRevision : -1 });
+      nextGroups = m.groups;
+      nextMeta = m.groupMeta;
+      nextRevision = Math.max(nextRevision, cloudRev);
+      if ((Date.parse(cloudRaw.updatedAt || '') || 0) >= (Date.parse(nextUpdatedAt || '') || 0)) {
+        nextUpdatedAt = cloudRaw.updatedAt || nextUpdatedAt;
+      }
+    }
+
+    memoryStore.groups = nextGroups;
+    memoryStore.groupMeta = nextMeta;
+    memoryStore.revision = nextRevision;
+    memoryStore.updatedAt = nextUpdatedAt;
+    memoryStore.loaded = true;
+
+    // Mirror cloud data onto local disk for fast subsequent reads
+    if (cloudRaw?.groups) {
+      void writeLocalDiskChannels({
+        revision: memoryStore.revision,
+        updatedAt: memoryStore.updatedAt,
+        groups: memoryStore.groups,
+        groupMeta: memoryStore.groupMeta
+      }).catch(() => {});
+    } else if (!cloudRaw && countTotalSavedRows(memoryStore.groups) > 0 && (mode === 'gist' || mode === 'upstash' || mode === 'jsonbin')) {
+      void scheduleCloudWrite(true);
+    }
+
+    return memoryStore;
+  })();
+
+  if (!forceCloudRefresh) storeLoadPromise = loader;
+  try {
+    return await loader;
+  } finally {
+    if (storeLoadPromise === loader) storeLoadPromise = null;
+  }
+}
+
+async function readSavedChannels({ forceCloudRefresh = false } = {}) {
+  const store = await ensureStoreLoaded(forceCloudRefresh);
+  return {
+    revision: store.revision,
+    groups: store.groups,
+    groupMeta: store.groupMeta,
+    updatedAt: store.updatedAt,
+    storage: getStorageInfo()
+  };
+}
+
+async function writeSavedChannels(inputGroups, inputGroupMeta = {}, options = {}) {
+  await ensureStoreLoaded(false);
+  const merged = mergeStates(memoryStore, inputGroups, inputGroupMeta, options);
+  memoryStore.groups = merged.groups;
+  memoryStore.groupMeta = merged.groupMeta;
+  memoryStore.revision = (memoryStore.revision || 0) + 1;
+  memoryStore.updatedAt = new Date().toISOString();
+
+  const payload = {
+    revision: memoryStore.revision,
+    updatedAt: memoryStore.updatedAt,
+    groups: memoryStore.groups,
+    groupMeta: memoryStore.groupMeta
+  };
+
+  await writeLocalDiskChannels(payload);
+  if (options.flush) {
+    await scheduleCloudWrite(true);
+  } else {
+    void scheduleCloudWrite(false);
+  }
+
+  return {
+    ...payload,
+    storage: getStorageInfo()
+  };
 }
 
 function sendJson(res, status, payload) {
@@ -1065,23 +1601,56 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'tiktok-channel-checker', maxAccounts: MAX_ACCOUNTS, groups: SAVED_GROUPS, build: '2026-12-20-v6' });
+      await ensureStoreLoaded(false);
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'tiktok-channel-checker',
+        maxAccounts: MAX_ACCOUNTS,
+        groups: SAVED_GROUPS,
+        revision: memoryStore.revision,
+        storage: getStorageInfo(),
+        build: '2026-12-20-v7'
+      });
     }
 
     if (pathname === '/api/channels' && req.method === 'GET') {
-      const saved = await readSavedChannels();
+      const forceCloudRefresh = url.searchParams.get('refresh') === '1';
+      const sinceParam = url.searchParams.get('since');
+      const saved = await readSavedChannels({ forceCloudRefresh });
+      if (sinceParam !== null && sinceParam !== '' && !forceCloudRefresh) {
+        const sinceRev = Number(sinceParam);
+        if (Number.isFinite(sinceRev) && sinceRev >= 0 && sinceRev === saved.revision) {
+          return sendJson(res, 200, {
+            unchanged: true,
+            revision: saved.revision,
+            updatedAt: saved.updatedAt,
+            storage: saved.storage
+          });
+        }
+      }
       return sendJson(res, 200, saved);
     }
 
     if (pathname === '/api/history' && req.method === 'GET') {
       const saved = await readSavedChannels();
-      return sendJson(res, 200, { exportedAt: new Date().toISOString(), groups: saved.groups });
+      return sendJson(res, 200, {
+        exportedAt: new Date().toISOString(),
+        revision: saved.revision,
+        storage: saved.storage,
+        groups: saved.groups
+      });
     }
 
     if (pathname === '/api/channels' && (req.method === 'PUT' || req.method === 'POST')) {
       const rawBody = await readBody(req, 5_000_000);
       const body = rawBody ? JSON.parse(rawBody) : {};
-      const saved = await writeSavedChannels(body.groups || body, body.groupMeta || {});
+      const saved = await writeSavedChannels(body.groups || body, body.groupMeta || {}, {
+        baseRevision: body.baseRevision,
+        allowDelete: Boolean(body.allowDelete),
+        deletedKeys: body.deletedKeys || {},
+        clearedGroups: body.clearedGroups || [],
+        flush: Boolean(body.flush)
+      });
       return sendJson(res, 200, { ok: true, ...saved });
     }
 
@@ -1139,5 +1708,22 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`TikTok Channel Checker đang chạy tại http://localhost:${PORT}`);
+  const storage = getStorageInfo();
+  console.log(`TikTok Channel Checker đang chạy tại http://localhost:${PORT} [${storage.label}]`);
+  void ensureStoreLoaded(false).catch((err) => console.error('[init-store-error]', err?.message || err));
 });
+
+async function gracefulShutdown(signal) {
+  console.log(`[shutdown] Nhận tín hiệu ${signal}, đang đồng bộ dữ liệu trước khi tắt...`);
+  try {
+    if (cloudFlushTimer) {
+      await scheduleCloudWrite(true);
+    }
+    await Promise.allSettled([writeQueue, cloudWriteQueue]);
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

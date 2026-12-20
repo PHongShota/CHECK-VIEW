@@ -1,6 +1,8 @@
 const GROUPS = ['BKT', 'Mexico'];
 const MAX_ACCOUNTS = 50;
+const MAX_HISTORY = 200;
 const CONCURRENCY = 5;
+const SYNC_POLL_INTERVAL_MS = 30000;
 const LOCAL_KEY = 'tiktok_checker_saved_v2';
 
 const $ = (id) => document.getElementById(id);
@@ -68,6 +70,15 @@ let persistChain = Promise.resolve();
 let dataVersion = 0;
 let savedVersion = 0;
 let userMutatedBeforeSync = false;
+let serverRevision = 0;
+let storageInfo = null;
+let pendingAllowDelete = false;
+let pendingFlush = false;
+let pendingDeletedKeys = { BKT: new Set(), Mexico: new Set() };
+let pendingClearedGroups = new Set();
+let pullInFlight = false;
+let lastPullAt = 0;
+let deferredSyncRender = false;
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -119,13 +130,40 @@ function toast(message, type = '') {
   }, 3400);
 }
 
-function setSaveStatus(kind, text) {
+function setSaveStatus(kind, text, title = '') {
   const box = $('saveStatus');
   const label = $('saveStatusText');
   if (!box || !label) return;
   box.classList.toggle('saving', kind === 'saving');
   box.classList.toggle('error', kind === 'error');
+  box.classList.toggle('warn', kind === 'warn');
   label.textContent = text;
+  if (title) box.title = title;
+}
+
+function updateStorageStatusLabel(baseText) {
+  if (!storageInfo) {
+    setSaveStatus('saved', baseText);
+    return;
+  }
+  if (storageInfo.cloud) {
+    const errNote = storageInfo.lastCloudError ? ` (lỗi tạm: ${storageInfo.lastCloudError})` : '';
+    setSaveStatus(
+      storageInfo.lastCloudError ? 'warn' : 'saved',
+      `☁️ ${baseText}`,
+      `${storageInfo.label} — dữ liệu & lịch sử được lưu vĩnh viễn và đồng bộ cho mọi thiết bị${errNote}`
+    );
+    return;
+  }
+  if (storageInfo.mode === 'ephemeral') {
+    setSaveStatus(
+      'warn',
+      `${baseText} • Bộ nhớ tạm`,
+      'Server Render Free sẽ xóa ổ đĩa tạm khi ngủ/deploy lại. Thêm biến môi trường GITHUB_TOKEN trên Render để tự động lưu vĩnh viễn lên GitHub Gist cho mọi thiết bị.'
+    );
+    return;
+  }
+  setSaveStatus('saved', baseText, `${storageInfo.label} — tự động đồng bộ qua máy chủ`);
 }
 
 function clientExtractKey(raw) {
@@ -223,7 +261,7 @@ function dedupeAndSortHistory(list) {
     const tb = Date.parse(b.checkedAt || '') || 0;
     return ta - tb;
   });
-  return clean.slice(-100);
+  return clean.slice(-MAX_HISTORY);
 }
 
 function normalizeHistory(item, result) {
@@ -313,7 +351,9 @@ function buildRowFromRawItem(item) {
     result,
     lastSuccessAt,
     note: String(item.note || ''),
+    noteUpdatedAt: String(item.noteUpdatedAt || ''),
     links: String(item.links || ''),
+    linksUpdatedAt: String(item.linksUpdatedAt || ''),
     history
   };
 }
@@ -373,8 +413,10 @@ function serializeRow(row) {
     result,
     lastSuccessAt: row.lastSuccessAt || result?.lastSuccessAt || '',
     note: row.note || '',
+    noteUpdatedAt: row.noteUpdatedAt || '',
     links: row.links || '',
-    history: Array.isArray(row.history) ? row.history.slice(-100) : []
+    linksUpdatedAt: row.linksUpdatedAt || '',
+    history: Array.isArray(row.history) ? row.history.slice(-MAX_HISTORY) : []
   };
 }
 
@@ -404,6 +446,7 @@ function saveLocal() {
         groups: serializeGroups(),
         groupMeta: serializeGroupMeta(),
         activeGroup: state.activeGroup,
+        serverRevision,
         savedAt: new Date().toISOString()
       })
     );
@@ -424,11 +467,90 @@ function loadLocal() {
   }
 }
 
-function queuePersist(delay = 450) {
+function isUserEditingText() {
+  const active = document.activeElement;
+  if (!active) return false;
+  if (active.id === 'accountsInput' || active.id === 'quickAddInput' || active.id === 'searchInput') return true;
+  if (active.classList?.contains('row-note-input') || active.classList?.contains('row-links-input')) return true;
+  return false;
+}
+
+function applyCanonicalServerState(serverData, { preferServerList = false, allowRender = true } = {}) {
+  if (!serverData?.groups) return false;
+  const countFrom = (groups) => GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
+  if (typeof serverData.revision === 'number' && serverData.revision > serverRevision) {
+    serverRevision = serverData.revision;
+  }
+  if (serverData.storage) {
+    storageInfo = serverData.storage;
+  }
+
+  let changed = false;
+  for (const group of GROUPS) {
+    const serverList = Array.isArray(serverData.groups[group]) ? serverData.groups[group] : [];
+    const localRows = state.groups[group] || [];
+    if (preferServerList) {
+      const existingByKey = new Map(localRows.map((r) => [rowKey(r), r]));
+      const nextRows = [];
+      for (const rawItem of serverList) {
+        const built = buildRowFromRawItem(rawItem);
+        if (!built) continue;
+        const prev = existingByKey.get(rowKey(built));
+        if (prev) {
+          built.id = prev.id;
+          built.checking = Boolean(prev.checking);
+        }
+        nextRows.push(built);
+      }
+      if (JSON.stringify(localRows.map(serializeRow)) !== JSON.stringify(nextRows.map(serializeRow))) {
+        changed = true;
+      }
+      state.groups[group] = nextRows;
+    } else {
+      const { rows, changedLocal } = mergeGroupRows(localRows, serverList);
+      state.groups[group] = rows;
+      if (changedLocal) changed = true;
+    }
+    const serverLast = serverData.groupMeta?.[group]?.lastCheckAt || '';
+    const localLast = state.groupMeta[group]?.lastCheckAt || computeGroupLastCheckAt(state.groups[group]);
+    state.groupMeta[group] = {
+      lastCheckAt: (Date.parse(serverLast) || 0) > (Date.parse(localLast) || 0) ? serverLast : localLast
+    };
+  }
+
+  if (changed) {
+    saveLocal();
+    if (allowRender) {
+      if (isUserEditingText()) {
+        deferredSyncRender = true;
+        renderGroupTabs();
+        renderMetricSummary();
+        renderStats();
+      } else {
+        if (!state.bulkEditorOpen) {
+          state.bulkEditorOpen = getActiveRows().length === 0;
+        }
+        syncTextareaFromRows();
+        renderAll();
+      }
+    }
+  }
+  return changed || countFrom(serverData.groups) > 0;
+}
+
+function queuePersist(delay = 450, opts = {}) {
   userMutatedBeforeSync = true;
+  if (opts.allowDelete) pendingAllowDelete = true;
+  if (opts.flush) pendingFlush = true;
+  if (opts.deletedKey && opts.group && pendingDeletedKeys[opts.group]) {
+    pendingDeletedKeys[opts.group].add(String(opts.deletedKey).toLowerCase());
+  }
+  if (opts.clearedGroup) {
+    pendingClearedGroups.add(opts.clearedGroup);
+  }
   dataVersion += 1;
   saveLocal();
-  setSaveStatus('saving', 'Đang lưu...');
+  setSaveStatus('saving', 'Đang lưu & đồng bộ...');
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
@@ -436,7 +558,22 @@ function queuePersist(delay = 450) {
   }, delay);
 }
 
-function persistNow() {
+function consumePendingSyncFlags(opts = {}) {
+  const allowDelete = Boolean(opts.allowDelete || pendingAllowDelete);
+  const flush = Boolean(opts.flush || pendingFlush);
+  const deletedKeys = {
+    BKT: Array.from(pendingDeletedKeys.BKT),
+    Mexico: Array.from(pendingDeletedKeys.Mexico)
+  };
+  const clearedGroups = Array.from(pendingClearedGroups);
+  pendingAllowDelete = false;
+  pendingFlush = false;
+  pendingDeletedKeys = { BKT: new Set(), Mexico: new Set() };
+  pendingClearedGroups = new Set();
+  return { allowDelete, flush, deletedKeys, clearedGroups };
+}
+
+function persistNow(opts = {}) {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -445,6 +582,8 @@ function persistNow() {
   const version = dataVersion;
   const snapshot = serializeGroups();
   const groupMeta = serializeGroupMeta();
+  const flags = consumePendingSyncFlags(opts);
+  const baseRevision = serverRevision;
   persistChain = persistChain
     .catch(() => {})
     .then(async () => {
@@ -452,12 +591,29 @@ function persistNow() {
         const res = await fetch('/api/channels', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ groups: snapshot, groupMeta })
+          body: JSON.stringify({
+            groups: snapshot,
+            groupMeta,
+            baseRevision,
+            allowDelete: flags.allowDelete,
+            deletedKeys: flags.deletedKeys,
+            clearedGroups: flags.clearedGroups,
+            flush: flags.flush
+          })
         });
         if (!res.ok) throw new Error('save failed');
+        const saved = await res.json().catch(() => null);
+        if (saved?.storage) storageInfo = saved.storage;
+        const hadRemoteMerge = typeof saved?.revision === 'number' && saved.revision > baseRevision + 1;
+        if (typeof saved?.revision === 'number') serverRevision = saved.revision;
         if (version > savedVersion) savedVersion = version;
+        if (hadRemoteMerge && saved?.groups && savedVersion >= dataVersion && !state.running) {
+          applyCanonicalServerState(saved, { preferServerList: true, allowRender: true });
+        } else {
+          saveLocal();
+        }
         if (savedVersion >= dataVersion) {
-          setSaveStatus('saved', `Đã tự động lưu lúc ${new Date().toLocaleTimeString('vi-VN')}`);
+          updateStorageStatusLabel(`Đã đồng bộ lúc ${new Date().toLocaleTimeString('vi-VN')}`);
         }
       } catch {
         setSaveStatus('error', 'Đã lưu trên trình duyệt (chưa đồng bộ máy chủ)');
@@ -470,8 +626,19 @@ function flushBeacon() {
   saveLocal();
   if (dataVersion <= savedVersion) return;
   try {
+    const flags = consumePendingSyncFlags({ flush: true });
     const blob = new Blob(
-      [JSON.stringify({ groups: serializeGroups(), groupMeta: serializeGroupMeta() })],
+      [
+        JSON.stringify({
+          groups: serializeGroups(),
+          groupMeta: serializeGroupMeta(),
+          baseRevision: serverRevision,
+          allowDelete: flags.allowDelete,
+          deletedKeys: flags.deletedKeys,
+          clearedGroups: flags.clearedGroups,
+          flush: true
+        })
+      ],
       { type: 'application/json' }
     );
     navigator.sendBeacon('/api/channels', blob);
@@ -521,6 +688,16 @@ function mergeSingleRow(primaryRow, secondaryRow) {
       ? newer.lastSuccessAt || older.lastSuccessAt || ''
       : older.lastSuccessAt || newer.lastSuccessAt || '';
 
+  const pickText = (aVal, aAt, bVal, bAt) => {
+    const ta = Date.parse(aAt || '') || 0;
+    const tb = Date.parse(bAt || '') || 0;
+    if (tb > ta) return { val: bVal || '', at: bAt || '' };
+    if (ta > tb) return { val: aVal || '', at: aAt || '' };
+    return { val: aVal || bVal || '', at: aAt || bAt || '' };
+  };
+  const notePicked = pickText(primaryRow.note, primaryRow.noteUpdatedAt, secondaryRow.note, secondaryRow.noteUpdatedAt);
+  const linksPicked = pickText(primaryRow.links, primaryRow.linksUpdatedAt, secondaryRow.links, secondaryRow.linksUpdatedAt);
+
   return {
     id: primaryRow.id || state.nextRowId++,
     raw: primaryRow.raw || secondaryRow.raw,
@@ -529,8 +706,10 @@ function mergeSingleRow(primaryRow, secondaryRow) {
     checking: Boolean(primaryRow.checking),
     result: mergedResult,
     lastSuccessAt,
-    note: primaryRow.note || secondaryRow.note || '',
-    links: primaryRow.links || secondaryRow.links || '',
+    note: notePicked.val,
+    noteUpdatedAt: notePicked.at,
+    links: linksPicked.val,
+    linksUpdatedAt: linksPicked.at,
     history: mergedHistory
   };
 }
@@ -1501,7 +1680,7 @@ async function runRows(group, targets) {
         state.bulkEditorOpen = false;
       }
       renderAll();
-      await persistNow();
+      await persistNow({ flush: true });
       const counts = computeCounts(state.groups[group] || []);
       toast(`Mục ${group}: đã kiểm tra ${list.length} kênh • ${counts.ok} hoạt động, ${counts.private} riêng tư, ${counts.issue} lỗi/không tồn tại`);
     }
@@ -1567,12 +1746,13 @@ function deleteRow(rowId) {
   const row = rows.find((r) => r.id === rowId);
   if (!row) return;
   if ((row.note || row.links) && !window.confirm('Kênh này có note/link đã ghi. Xóa kênh khỏi danh sách?')) return;
+  const deletedKey = rowKey(row);
   state.groups[state.activeGroup] = rows.filter((r) => r.id !== rowId);
   if (state.groups[state.activeGroup].length === 0) {
     state.bulkEditorOpen = true;
   }
   syncTextareaFromRows();
-  queuePersist(150);
+  queuePersist(150, { allowDelete: true, flush: true, deletedKey, group: state.activeGroup });
   renderAll();
   toast(`Đã xóa kênh ${row.username ? `@${row.username}` : row.raw} khỏi mục ${state.activeGroup}`);
 }
@@ -1740,7 +1920,7 @@ async function importJsonFile(file) {
     }
     state.bulkEditorOpen = getActiveRows().length === 0;
     syncTextareaFromRows();
-    queuePersist(100);
+    queuePersist(100, { flush: true });
     renderAll();
     toast(`Đã khôi phục thành công dữ liệu (${totalImported} kênh) kèm số liệu & lịch sử +/-`);
   } catch {
@@ -1773,7 +1953,7 @@ function clearActiveGroup() {
   });
   $('progressBox').classList.add('hidden');
   updateInputCounter();
-  queuePersist(100);
+  queuePersist(100, { allowDelete: true, flush: true, clearedGroup: state.activeGroup });
   renderAll();
   toast(`Đã xóa toàn bộ kênh trong mục ${state.activeGroup}`);
 }
@@ -1797,7 +1977,7 @@ function loadExample() {
   }
   $('accountsInput').value = samples;
   syncRowsFromTextarea();
-  queuePersist(200);
+  queuePersist(200, { allowDelete: true, flush: true });
   renderAll();
   toast(`Đã nạp danh sách ví dụ vào mục ${state.activeGroup} — bấm Kiểm tra tất cả để thử`);
 }
@@ -1805,9 +1985,15 @@ function loadExample() {
 function bindEvents() {
   $('accountsInput').addEventListener('input', () => {
     syncRowsFromTextarea();
-    queuePersist();
+    queuePersist(450, { allowDelete: true });
     renderAll();
   });
+
+  if ($('btnSyncNow')) {
+    $('btnSyncNow').addEventListener('click', () => {
+      void pullFromServer({ manual: true, forceCloud: true });
+    });
+  }
 
   $('btnStart').addEventListener('click', startCheck);
   $('btnRetryFailed').addEventListener('click', retryFailed);
@@ -1891,9 +2077,23 @@ function bindEvents() {
     if (!target.classList.contains('row-note-input') && !target.classList.contains('row-links-input')) return;
     const row = getActiveRows().find((r) => r.id === Number(target.dataset.rowId));
     if (!row) return;
-    if (target.classList.contains('row-note-input')) row.note = target.value;
-    else row.links = target.value;
-    queuePersist(600);
+    const nowIso = new Date().toISOString();
+    if (target.classList.contains('row-note-input')) {
+      row.note = target.value;
+      row.noteUpdatedAt = nowIso;
+    } else {
+      row.links = target.value;
+      row.linksUpdatedAt = nowIso;
+    }
+    queuePersist(600, { flush: true });
+  });
+
+  $('resultsBody').addEventListener('focusout', () => {
+    if (deferredSyncRender && !isUserEditingText()) {
+      deferredSyncRender = false;
+      syncTextareaFromRows();
+      renderAll();
+    }
   });
 
   $('accountsInput').addEventListener('keydown', (e) => {
@@ -1918,6 +2118,13 @@ function bindEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flushBeacon();
+    } else if (document.visibilityState === 'visible') {
+      void pullFromServer({ manual: false, forceCloud: false });
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (Date.now() - lastPullAt >= 10000) {
+      void pullFromServer({ manual: false, forceCloud: false });
     }
   });
 
@@ -1958,6 +2165,9 @@ function hydrateInstantFromLocal() {
   if (localData?.activeGroup && GROUPS.includes(localData.activeGroup)) {
     state.activeGroup = localData.activeGroup;
   }
+  if (typeof localData?.serverRevision === 'number' && localData.serverRevision > 0) {
+    serverRevision = localData.serverRevision;
+  }
   if (localCount > 0) {
     hydrateGroups(localData.groups, localData.groupMeta || null);
     state.bulkEditorOpen = getActiveRows().length === 0;
@@ -1965,21 +2175,89 @@ function hydrateInstantFromLocal() {
   } else {
     hydrateGroups({});
     state.bulkEditorOpen = true;
-    setSaveStatus('saved', 'Nhập ID 1 lần — tự động lưu cố định');
+    setSaveStatus('saved', 'Đang tải dữ liệu đồng bộ...');
   }
   syncTextareaFromRows();
   renderAll();
 }
 
+async function pullFromServer({ manual = false, forceCloud = false } = {}) {
+  if (pullInFlight) return;
+  if (state.running) {
+    if (manual) toast('Đang chạy kiểm tra, vui lòng chờ xong rồi đồng bộ', 'warn');
+    return;
+  }
+  if (!manual && dataVersion > savedVersion) return;
+  if (!manual && Date.now() - lastPullAt < 8000) return;
+
+  pullInFlight = true;
+  lastPullAt = Date.now();
+  const syncBtn = $('btnSyncNow');
+  if (manual && syncBtn) {
+    syncBtn.disabled = true;
+    syncBtn.classList.add('spinning');
+  }
+
+  try {
+    const params = new URLSearchParams();
+    if (forceCloud) params.set('refresh', '1');
+    else if (!manual && serverRevision > 0) params.set('since', String(serverRevision));
+    const qs = params.toString();
+    const res = await fetch(`/api/channels${qs ? `?${qs}` : ''}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('sync failed');
+    const serverData = await res.json();
+    if (serverData?.storage) storageInfo = serverData.storage;
+    if (serverData?.unchanged) {
+      if (manual) {
+        updateStorageStatusLabel(`Đã là bản mới nhất lúc ${new Date().toLocaleTimeString('vi-VN')}`);
+        toast('Dữ liệu hiện tại đã là bản mới nhất');
+      }
+      return;
+    }
+    if (!serverData?.groups) return;
+
+    const countFrom = (groups) => GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
+    const serverCount = countFrom(serverData.groups);
+    const localCount = countFrom(state.groups);
+
+    if (serverCount === 0 && localCount > 0) {
+      await persistNow({ flush: true });
+      if (manual) toast(`Đã đồng bộ ${localCount} kênh từ thiết bị này lên máy chủ`);
+      return;
+    }
+
+    const preferServerList = typeof serverData.revision === 'number' && serverData.revision > serverRevision;
+    const changed = applyCanonicalServerState(serverData, { preferServerList, allowRender: true });
+    const totalCount = countFrom(state.groups);
+    updateStorageStatusLabel(
+      totalCount > 0
+        ? `Đã đồng bộ ${totalCount} kênh • ${new Date().toLocaleTimeString('vi-VN')}`
+        : 'Nhập ID 1 lần — tự động đồng bộ mọi thiết bị'
+    );
+    if (manual) {
+      toast(changed ? `Đã cập nhật dữ liệu mới nhất (${totalCount} kênh)` : `Đã đồng bộ xong (${totalCount} kênh)`);
+    }
+  } catch {
+    if (manual) toast('Không kết nối được máy chủ để đồng bộ', 'error');
+  } finally {
+    pullInFlight = false;
+    if (syncBtn) {
+      syncBtn.disabled = false;
+      syncBtn.classList.remove('spinning');
+    }
+  }
+}
+
 async function syncWithServerOnStartup() {
   let serverData = null;
   try {
-    const res = await fetch('/api/channels');
+    const res = await fetch('/api/channels', { cache: 'no-store' });
     if (res.ok) serverData = await res.json();
   } catch {
     serverData = null;
   }
 
+  lastPullAt = Date.now();
   const countFrom = (groups) => GROUPS.reduce((sum, g) => sum + (Array.isArray(groups?.[g]) ? groups[g].length : 0), 0);
   const localCountBefore = countFrom(state.groups);
 
@@ -1990,22 +2268,31 @@ async function syncWithServerOnStartup() {
     return;
   }
 
+  if (serverData.storage) storageInfo = serverData.storage;
+  const serverRev = typeof serverData.revision === 'number' ? serverData.revision : 0;
+  const serverIsNewer = serverRev > serverRevision && !userMutatedBeforeSync;
+  if (serverRev > serverRevision) serverRevision = serverRev;
+
   let anyLocalChange = false;
   let anyServerPushNeeded = false;
 
   for (const group of GROUPS) {
-    const { rows, changedLocal, needsServerPush } = mergeGroupRows(
-      state.groups[group] || [],
-      serverData.groups[group] || []
-    );
-    state.groups[group] = rows;
+    const serverList = Array.isArray(serverData.groups[group]) ? serverData.groups[group] : [];
+    const localRows = state.groups[group] || [];
+    if (serverIsNewer && serverList.length > 0 && localRows.length === 0) {
+      state.groups[group] = serverList.map(buildRowFromRawItem).filter(Boolean);
+      anyLocalChange = true;
+    } else {
+      const { rows, changedLocal, needsServerPush } = mergeGroupRows(localRows, serverList);
+      state.groups[group] = rows;
+      if (changedLocal) anyLocalChange = true;
+      if (needsServerPush) anyServerPushNeeded = true;
+    }
     const serverLast = serverData.groupMeta?.[group]?.lastCheckAt || '';
-    const localLast = state.groupMeta[group]?.lastCheckAt || computeGroupLastCheckAt(rows);
+    const localLast = state.groupMeta[group]?.lastCheckAt || computeGroupLastCheckAt(state.groups[group]);
     state.groupMeta[group] = {
       lastCheckAt: (Date.parse(serverLast) || 0) > (Date.parse(localLast) || 0) ? serverLast : localLast
     };
-    if (changedLocal) anyLocalChange = true;
-    if (needsServerPush) anyServerPushNeeded = true;
   }
 
   const totalCount = countFrom(state.groups);
@@ -2020,11 +2307,11 @@ async function syncWithServerOnStartup() {
 
   if (anyServerPushNeeded && totalCount > 0) {
     setSaveStatus('saving', 'Đang đồng bộ dữ liệu lên máy chủ...');
-    await persistNow();
+    await persistNow({ flush: true });
   } else if (totalCount > 0) {
-    setSaveStatus('saved', `Đã đồng bộ ${totalCount} kênh đã lưu`);
+    updateStorageStatusLabel(`Đã đồng bộ ${totalCount} kênh`);
   } else {
-    setSaveStatus('saved', 'Nhập ID 1 lần — tự động lưu cố định');
+    updateStorageStatusLabel('Nhập ID 1 lần — tự động đồng bộ mọi thiết bị');
   }
 }
 
@@ -2034,6 +2321,7 @@ async function checkHealth() {
     if (!res.ok) throw new Error('bad');
     const data = await res.json();
     if (data?.maxAccounts) $('inputCounter').title = `Tối đa ${data.maxAccounts} kênh mỗi mục`;
+    if (data?.storage) storageInfo = data.storage;
   } catch {
     $('serviceText').textContent = 'Mất kết nối máy chủ';
   }
@@ -2043,3 +2331,8 @@ bindEvents();
 hydrateInstantFromLocal();
 syncWithServerOnStartup();
 checkHealth();
+setInterval(() => {
+  if (document.visibilityState === 'visible') {
+    void pullFromServer({ manual: false, forceCloud: false });
+  }
+}, SYNC_POLL_INTERVAL_MS);
